@@ -11,11 +11,14 @@ public delegate ValueTask AscfDecodedChunkConsumer(ReadOnlyMemory<byte> chunk, l
 
 public interface IAscfStreamDecodeScheduler
 {
+    bool AllowsChunkReadAhead => false;
+
     ValueTask WaitForBytesAsync(long encodedLength, CancellationToken token);
+
     ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token);
 }
 
-public static class AscfFileReader
+public static partial class AscfFileReader
 {
     public readonly record struct DecodeResult(AscfRawHashes Hashes, long RawSize);
     public readonly record struct DecodedArrayResult(byte[] Raw, AscfRawHashes Hashes, long RawSize);
@@ -234,10 +237,7 @@ public static class AscfFileReader
         options.Validate();
         var input = FileFormatStreams.OpenSequentialReadAsync(path, options.BufferSize);
         await using (input.ConfigureAwait(false))
-        {
-            var fileHeader = await ReadHeaderAsync(input, options, token).ConfigureAwait(false);
-            return await ReadChunkIndexFromEndAsync(input, fileHeader, token).ConfigureAwait(false);
-        }
+            return await ReadChunkIndexAsync(input, options, token).ConfigureAwait(false);
     }
 
     /// <summary> validates a partial file for chunk aligned resume </summary>
@@ -316,7 +316,7 @@ public static class AscfFileReader
         ValidateHashResultOptions(options);
         var fileHeader = ValidateHeader(encoded, options, encoded.Length);
         var raw = AllocateInMemoryDecodeBuffer(fileHeader, options);
-        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options));
+        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options), options);
         var hashes = DecodeToArray(encoded, raw, fileHeader, hasher);
         return new DecodedArrayResult(raw, GetResultHashes(hashes, options), fileHeader.RawSize);
     }
@@ -375,7 +375,7 @@ public static class AscfFileReader
         ValidateHashResultOptions(options);
         using var input = FileFormatStreams.OpenSequentialRead(inputPath, options.BufferSize);
         var fileHeader = ReadHeader(input, options);
-        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options));
+        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options), options);
 
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
         var maxStoredPayloadSize = fileHeader.RawChunkSize;
@@ -484,51 +484,38 @@ public static class AscfFileReader
             options,
             encodedStream.CanSeek ? encodedStream.Length - encodedStartPosition : null);
 
-        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options));
+        using var hasher = CreateRawHasher(GetHashAlgorithms(fileHeader, options), options);
         if (copyPayload) await output.WriteAsync(header.AsMemory(0, header.Length), token).ConfigureAwait(false);
 
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var maxStoredPayloadSize = fileHeader.RawChunkSize;
-        var compressedBuffer = ArrayPool<byte>.Shared.Rent(maxStoredPayloadSize);
-        var rawBuffer = ArrayPool<byte>.Shared.Rent(fileHeader.RawChunkSize);
-        try
-        {
-            var decoded = await DecodeChunksAsync(
-                    encodedStream,
-                    copyPayload ? output : Stream.Null,
-                    hasher,
-                    fileHeader,
-                    chunkHeader,
-                    compressedBuffer,
-                    rawBuffer,
-                    transform,
-                    writeWirePayload: true,
-                    token: token)
-                .ConfigureAwait(false);
-            await ReadAndValidateIndexAsync(encodedStream, copyPayload ? output : Stream.Null, decoded.Entries, decoded.RawSize, decoded.EncodedOffset, transform, writeWirePayload: true, token: token)
-                .ConfigureAwait(false);
+        var decoded = await DecodeChunksAsync(
+                encodedStream,
+                copyPayload ? output : Stream.Null,
+                hasher,
+                fileHeader,
+                chunkHeader,
+                transform,
+                writeWirePayload: true,
+                token: token)
+            .ConfigureAwait(false);
+        await ReadAndValidateIndexAsync(encodedStream, copyPayload ? output : Stream.Null, decoded.Entries, decoded.RawSize, decoded.EncodedOffset, transform, writeWirePayload: true, token: token)
+            .ConfigureAwait(false);
 
-            if (await HasTrailingByteAsync(encodedStream, transform, token).ConfigureAwait(false))
-            {
-                throw new InvalidDataException(".ascf stream contained trailing bytes.");
-            }
-
-            var hashes = FinalizeHashes(fileHeader, hasher);
-            var storedHashes = fileHeader.RawHashes.Merge(hashes);
-            await RewriteStoredHeaderAsync(
-                    output,
-                    fileHeader,
-                    output.Length,
-                    storedHashes,
-                    token)
-                .ConfigureAwait(false);
-            return new StoredStreamResult(GetResultHashes(hashes, options), storedHashes.ToPublic(), decoded.RawSize, output.Length);
-        }
-        finally
+        if (await HasTrailingByteAsync(encodedStream, transform, token).ConfigureAwait(false))
         {
-            ArrayPool<byte>.Shared.Return(rawBuffer);
-            ArrayPool<byte>.Shared.Return(compressedBuffer);
+            throw new InvalidDataException(".ascf stream contained trailing bytes.");
         }
+
+        var hashes = FinalizeHashes(fileHeader, hasher);
+        var storedHashes = fileHeader.RawHashes.Merge(hashes);
+        await RewriteStoredHeaderAsync(
+                output,
+                fileHeader,
+                output.Length,
+                storedHashes,
+                token)
+            .ConfigureAwait(false);
+        return new StoredStreamResult(GetResultHashes(hashes, options), storedHashes.ToPublic(), decoded.RawSize, output.Length);
     }
 
     public static Task<DecodeResult> DecodeFileToRawFileAsync(
@@ -739,7 +726,7 @@ public static class AscfFileReader
         var output = stagedFile.OpenSequentialWrite(options.BufferSize);
         await using (output.ConfigureAwait(false))
         {
-            using var hasher = computeHash ? CreateRawHasher(GetHashAlgorithms(fileHeader, options)) : null;
+            using var hasher = computeHash ? CreateRawHasher(GetHashAlgorithms(fileHeader, options), options) : null;
             await DecodeIndexedChunksInOrderAsync(input, output, hasher, fileHeader, chunkIndex, token)
                 .ConfigureAwait(false);
 
@@ -776,7 +763,7 @@ public static class AscfFileReader
             {
                 await output.FlushAsync(token).ConfigureAwait(false);
                 output.Position = 0;
-                hashes = await ComputeHashesAsync(output, GetHashAlgorithms(fileHeader, options), options.BufferSize, token).ConfigureAwait(false);
+                hashes = await ComputeHashesAsync(output, GetHashAlgorithms(fileHeader, options), options, token).ConfigureAwait(false);
                 ValidateComputedStoredHashes(fileHeader, hashes);
             }
 
@@ -799,7 +786,7 @@ public static class AscfFileReader
         var output = stagedFile.OpenSequentialWrite(options.BufferSize);
         await using (output.ConfigureAwait(false))
         {
-            using var hasher = computeHash ? CreateRawHasher(GetHashAlgorithms(fileHeader, options)) : null;
+            using var hasher = computeHash ? CreateRawHasher(GetHashAlgorithms(fileHeader, options), options) : null;
             await DecodeChunksParallelOrderedAsync(
                     input.SafeFileHandle,
                     output,
@@ -831,10 +818,13 @@ public static class AscfFileReader
         options.Validate();
         var input = FileFormatStreams.OpenSequentialReadAsync(inputPath, options.BufferSize);
         await using (input.ConfigureAwait(false))
-            return await TryWriteStoredRawWrappedLz4Async(input, outputPath, options, token).ConfigureAwait(false);
+        {
+            var result = await TryWriteStoredRawWrappedLz4Async(input, outputPath, options, token).ConfigureAwait(false);
+            return result.Written;
+        }
     }
 
-    internal static async Task<WrappedLz4FileFormat.WriteResult?> TryWriteStoredRawWrappedLz4Async(
+    internal static async Task<(WrappedLz4FileFormat.WriteResult? Written, long RawSize)> TryWriteStoredRawWrappedLz4Async(
         FileStream input,
         string outputPath,
         AscfReaderOptions options,
@@ -846,7 +836,7 @@ public static class AscfFileReader
         var fileHeader = await ReadHeaderAsync(input, options, token).ConfigureAwait(false);
         if (fileHeader.RawSize > int.MaxValue)
         {
-            return null;
+            return (null, fileHeader.RawSize);
         }
 
         var wrappedRawSize = (int)fileHeader.RawSize;
@@ -857,13 +847,14 @@ public static class AscfFileReader
             await WriteWrappedRawHeaderAsync(output, wrappedRawSize, token).ConfigureAwait(false);
             if (!await TryCopyStoredRawChunksAsWrappedLz4Async(input, output, fileHeader, token).ConfigureAwait(false))
             {
-                return null;
+                return (null, fileHeader.RawSize);
             }
 
         }
 
         stagedFile.Commit();
-        return new WrappedLz4FileFormat.WriteResult(fileHeader.RawSize, WrappedLz4FileFormat.HeaderSize + fileHeader.RawSize);
+        return (new WrappedLz4FileFormat.WriteResult(fileHeader.RawSize,
+            WrappedLz4FileFormat.HeaderSize + fileHeader.RawSize), fileHeader.RawSize);
     }
 
     private static async Task<AscfFileHeader> ReadHeaderAsync(Stream input, AscfReaderOptions options, CancellationToken token)
@@ -920,8 +911,8 @@ public static class AscfFileReader
     private static async Task<bool> TryCopyStoredRawChunksAsWrappedLz4Async(FileStream input, Stream output, AscfFileHeader fileHeader, CancellationToken token)
     {
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var copyBuffer = ArrayPool<byte>.Shared.Rent(fileHeader.RawChunkSize);
-        var entries = new List<AscfChunkIndexEntry>(fileHeader.ChunkCount);
+        byte[]? copyBuffer = null;
+        var entries = new List<AscfChunkIndexEntry>(Math.Min(fileHeader.ChunkCount, 16));
         long rawSize = 0;
         long encodedOffset = AscfFileFormat.HeaderSize;
         try
@@ -936,6 +927,7 @@ public static class AscfFileReader
                     return false;
                 }
 
+                copyBuffer ??= ArrayPool<byte>.Shared.Rent((int)Math.Min(fileHeader.RawSize, fileHeader.RawChunkSize));
                 await input.ReadExactlyAsync(copyBuffer.AsMemory(0, chunk.StoredLength), token).ConfigureAwait(false);
                 ValidateStoredChecksumAndRawIfStoredRaw(chunk, copyBuffer.AsSpan(0, chunk.StoredLength));
                 await output.WriteAsync(copyBuffer.AsMemory(0, chunk.StoredLength), token).ConfigureAwait(false);
@@ -961,7 +953,8 @@ public static class AscfFileReader
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(copyBuffer);
+            if (copyBuffer is not null)
+                ArrayPool<byte>.Shared.Return(copyBuffer);
         }
     }
 
@@ -1348,45 +1341,30 @@ public static class AscfFileReader
             ? GetHashAlgorithms(fileHeader, options, preferStoredResultHashes)
             : AscfRawHashAlgorithms.None;
         using var hasher = hashAlgorithms != AscfRawHashAlgorithms.None
-            ? CreateRawHasher(hashAlgorithms)
+            ? CreateRawHasher(hashAlgorithms, options)
             : null;
 
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var maxStoredPayloadSize = fileHeader.RawChunkSize;
-        byte[]? compressedBuffer = scheduler is null ? ArrayPool<byte>.Shared.Rent(maxStoredPayloadSize) : null;
-        byte[]? rawBuffer = scheduler is null ? ArrayPool<byte>.Shared.Rent(fileHeader.RawChunkSize) : null;
-        try
-        {
-            var decoded = await DecodeChunksAsync(
-                    encodedStream,
-                    output,
-                    hasher,
-                    fileHeader,
-                    chunkHeader,
-                    compressedBuffer,
-                    rawBuffer,
-                    transform,
-                    writeWirePayload: false,
-                    token: token,
-                    scheduler,
-                    encodedLength,
-                    consumer: consumer)
-                .ConfigureAwait(false);
-            await ReadStreamIndexAsync(encodedStream, decoded, transform, scheduler, encodedLength, token).ConfigureAwait(false);
+        var decoded = await DecodeChunksAsync(
+                encodedStream,
+                output,
+                hasher,
+                fileHeader,
+                chunkHeader,
+                transform,
+                writeWirePayload: false,
+                token: token,
+                scheduler,
+                encodedLength,
+                consumer: consumer)
+            .ConfigureAwait(false);
+        await ReadStreamIndexAsync(encodedStream, decoded, transform, scheduler, encodedLength, token).ConfigureAwait(false);
 
-            return hasher is null
-                ? CreateHashlessDecodeResult(fileHeader, decoded.RawSize)
-                : preferStoredResultHashes
-                    ? CreatePreferredHashDecodeResult(fileHeader, hasher, options, decoded.RawSize)
-                    : CreateHashedDecodeResult(fileHeader, FinalizeHashes(fileHeader, hasher), options, decoded.RawSize);
-        }
-        finally
-        {
-            if (rawBuffer is not null)
-                ArrayPool<byte>.Shared.Return(rawBuffer);
-            if (compressedBuffer is not null)
-                ArrayPool<byte>.Shared.Return(compressedBuffer);
-        }
+        return hasher is null
+            ? CreateHashlessDecodeResult(fileHeader, decoded.RawSize)
+            : preferStoredResultHashes
+                ? CreatePreferredHashDecodeResult(fileHeader, hasher, options, decoded.RawSize)
+                : CreateHashedDecodeResult(fileHeader, FinalizeHashes(fileHeader, hasher), options, decoded.RawSize);
     }
 
     private static async Task<DecodedChunkResult> DecodeChunksAsync(
@@ -1395,8 +1373,6 @@ public static class AscfFileReader
         AscfRawContentHasher? hasher,
         AscfFileHeader fileHeader,
         byte[] chunkHeader,
-        byte[]? compressedBuffer,
-        byte[]? rawBuffer,
         AscfBufferTransform? transform,
         bool writeWirePayload,
         CancellationToken token,
@@ -1405,10 +1381,27 @@ public static class AscfFileReader
         byte[]? decodedArray = null,
         AscfDecodedChunkConsumer? consumer = null)
     {
+        if (scheduler is { AllowsChunkReadAhead: true } && output is not null && transform is null
+            && !writeWirePayload && decodedArray is null && consumer is null
+            && fileHeader.ChunkCount >= 4 && fileHeader.RawChunkSize <= AscfFileFormat.DefaultRawChunkBytes
+            && _readAheadSlots.Wait(0))
+        {
+            try
+            {
+                return await DecodeReadyChunksWithReadAheadAsync(encodedStream, output, hasher, fileHeader, chunkHeader,
+                    scheduler, encodedLength, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _readAheadSlots.Release();
+            }
+        }
+
         long rawSize = 0;
         long encodedOffset = AscfFileFormat.HeaderSize;
         var entries = new List<AscfChunkIndexEntry>(fileHeader.ChunkCount);
         byte[]? rentedRaw = null;
+        byte[]? rentedStored = null;
         try
         {
             for (var chunkIndex = 0; chunkIndex < fileHeader.ChunkCount; chunkIndex++)
@@ -1417,7 +1410,7 @@ public static class AscfFileReader
                     await WaitForInputAsync(checked(encodedOffset + AscfFileFormat.ChunkHeaderSize)).ConfigureAwait(false);
                 await ReadTransformedBytesAsync(encodedStream, chunkHeader.AsMemory(0, chunkHeader.Length), transform, token).ConfigureAwait(false);
                 var chunk = AscfChunkHeaderCodec.Read(chunkHeader, fileHeader, chunkIndex, rawSize);
-                if (chunk.StoresRaw)
+                if (scheduler is not null && chunk.StoresRaw)
                     ReturnRaw();
 
                 if (scheduler is not null)
@@ -1426,15 +1419,16 @@ public static class AscfFileReader
                 }
                 IAsyncDisposable? lease = scheduler is null ? null : await scheduler.AcquireAsync(token).ConfigureAwait(false);
                 byte[]? compressed = null;
-                byte[]? raw = null;
                 try
                 {
-                    compressed = compressedBuffer ?? ArrayPool<byte>.Shared.Rent(chunk.StoredLength);
-                    raw = rawBuffer ?? (chunk.StoresRaw || decodedArray is not null ? [] : rentedRaw ??= ArrayPool<byte>.Shared.Rent(chunk.RawLength));
+                    compressed = chunk.StoresRaw && decodedArray is not null
+                        ? []
+                        : scheduler is null ? RentStored(chunk.StoredLength) : ArrayPool<byte>.Shared.Rent(chunk.StoredLength);
+                    var raw = chunk.StoresRaw || decodedArray is not null ? [] : rentedRaw ??= ArrayPool<byte>.Shared.Rent(chunk.RawLength);
                     Memory<byte>? destination = decodedArray?.AsMemory(checked((int)rawSize), chunk.RawLength);
                     ReadOnlyMemory<byte> decoded = await ReadAndWriteChunkAsync(encodedStream, output, hasher, chunk,
                         chunkHeader, compressed, raw, transform, writeWirePayload, token, destination).ConfigureAwait(false);
-                    if (consumer is not null && compressedBuffer is null && !chunk.StoresRaw)
+                    if (scheduler is not null && consumer is not null && !chunk.StoresRaw)
                     {
                         ArrayPool<byte>.Shared.Return(compressed);
                         compressed = null;
@@ -1451,9 +1445,9 @@ public static class AscfFileReader
                 {
                     if (lease is not null)
                         await lease.DisposeAsync().ConfigureAwait(false);
-                    if (consumer is null)
+                    if (scheduler is not null && consumer is null)
                         ReturnRaw();
-                    if (compressedBuffer is null && compressed is not null)
+                    if (scheduler is not null && compressed is { Length: > 0 })
                         ArrayPool<byte>.Shared.Return(compressed);
                 }
 
@@ -1472,6 +1466,21 @@ public static class AscfFileReader
         finally
         {
             ReturnRaw();
+            if (rentedStored is not null)
+                ArrayPool<byte>.Shared.Return(rentedStored);
+        }
+
+        byte[] RentStored(int length)
+        {
+            if (rentedStored is not null)
+            {
+                if (rentedStored.Length >= length)
+                    return rentedStored;
+                ArrayPool<byte>.Shared.Return(rentedStored);
+                rentedStored = null;
+            }
+
+            return rentedStored = ArrayPool<byte>.Shared.Rent(length);
         }
 
         async ValueTask WaitForInputAsync(long requiredLength)
@@ -1582,31 +1591,20 @@ public static class AscfFileReader
         var raw = AllocateInMemoryDecodeBuffer(fileHeader, options);
 
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var maxStoredPayloadSize = fileHeader.RawChunkSize;
-        var compressedBuffer = ArrayPool<byte>.Shared.Rent(maxStoredPayloadSize);
-        try
-        {
-            var decoded = await DecodeChunksAsync(
-                    encodedStream,
-                    output: null,
-                    hasher: null,
-                    fileHeader,
-                    chunkHeader,
-                    compressedBuffer,
-                    rawBuffer: null,
-                    transform,
-                    writeWirePayload: false,
-                    token,
-                    decodedArray: raw)
-                .ConfigureAwait(false);
-            await ReadStreamIndexAsync(encodedStream, decoded, transform, null, encodedLength, token).ConfigureAwait(false);
+        var decoded = await DecodeChunksAsync(
+                encodedStream,
+                output: null,
+                hasher: null,
+                fileHeader,
+                chunkHeader,
+                transform,
+                writeWirePayload: false,
+                token,
+                decodedArray: raw)
+            .ConfigureAwait(false);
+        await ReadStreamIndexAsync(encodedStream, decoded, transform, null, encodedLength, token).ConfigureAwait(false);
 
-            return raw;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(compressedBuffer);
-        }
+        return raw;
     }
 
     private static async Task DecodeIndexedChunksInOrderAsync(
@@ -1619,9 +1617,12 @@ public static class AscfFileReader
     {
         var entries = chunkIndex.Entries;
         input.Position = AscfFileFormat.HeaderSize;
+        if (entries.Count == 0)
+            return;
 
-        var recordBuffer = ArrayPool<byte>.Shared.Rent(checked(AscfFileFormat.ChunkHeaderSize + fileHeader.RawChunkSize));
-        var rawBuffer = ArrayPool<byte>.Shared.Rent(fileHeader.RawChunkSize);
+        var chunkLength = (int)Math.Min(fileHeader.RawSize, fileHeader.RawChunkSize);
+        var recordBuffer = ArrayPool<byte>.Shared.Rent(checked(AscfFileFormat.ChunkHeaderSize + chunkLength));
+        byte[]? rawBuffer = null;
         try
         {
             for (var i = 0; i < entries.Count; i++)
@@ -1634,7 +1635,8 @@ public static class AscfFileReader
 
                 var recordLength = checked(AscfFileFormat.ChunkHeaderSize + entry.StoredLength);
                 await input.ReadExactlyAsync(recordBuffer.AsMemory(0, recordLength), token).ConfigureAwait(false);
-                var raw = DecodeIndexedChunkRecord(fileHeader, entry, recordBuffer, rawBuffer);
+                var raw = DecodeIndexedChunkRecord(fileHeader, entry, recordBuffer,
+                    entry.Method == AscfFileFormat.MethodRaw ? [] : rawBuffer ??= ArrayPool<byte>.Shared.Rent(chunkLength));
                 hasher?.AppendData(raw.Span);
                 await output.WriteAsync(raw, token).ConfigureAwait(false);
             }
@@ -1649,7 +1651,8 @@ public static class AscfFileReader
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rawBuffer);
+            if (rawBuffer is not null)
+                ArrayPool<byte>.Shared.Return(rawBuffer);
             ArrayPool<byte>.Shared.Return(recordBuffer);
         }
     }
@@ -1802,10 +1805,10 @@ public static class AscfFileReader
         }
     }
 
-    private static AscfRawContentHasher CreateRawHasher(AscfRawHashAlgorithms algorithms)
+    private static AscfRawContentHasher CreateRawHasher(AscfRawHashAlgorithms algorithms, AscfReaderOptions options)
     {
         AscfRawHashAlgorithmFlags.ValidateSupported(algorithms, nameof(algorithms));
-        return AscfRawContentHasher.Create(algorithms)
+        return AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3)
             ?? throw new InvalidOperationException(".ascf hash algorithm is invalid.");
     }
 
@@ -1912,7 +1915,9 @@ public static class AscfFileReader
                     var entriesThisPage = Math.Min(FileFormatBuffers.IndexEntriesPerPage, entries.Count - entryIndex);
                     var bytesThisPage = FileFormatBuffers.GetIndexPageByteCount(entriesThisPage);
                     input.ReadExactly(page.AsSpan(0, bytesThisPage));
-                    ValidateIndexEntriesPage(page.AsSpan(0, bytesThisPage), entriesThisPage, entries, entryIndex, indexChecksum);
+                    var indexPage = page.AsSpan(0, bytesThisPage);
+                    ValidateIndexEntriesPage(indexPage, entriesThisPage, entries, entryIndex);
+                    indexChecksum.Append(indexPage);
 
                     entryIndex += entriesThisPage;
                 }
@@ -1937,19 +1942,13 @@ public static class AscfFileReader
         long rawSize,
         long indexOffset)
     {
-        var indexLength = checked((long)entries.Count * AscfFileFormat.IndexEntrySize);
-        var indexChecksum = AscfChecksum.CreateIncrementalXxHash3();
-        for (var i = 0; i < entries.Count; i++)
-        {
-            var entryBytes = ReadSlice(encoded, ref position, AscfFileFormat.IndexEntrySize);
-            indexChecksum.Append(entryBytes);
-            ValidateIndexEntry(AscfChunkIndexCodec.ReadEntry(entryBytes), entries[i]);
-        }
-
+        var indexLength = checked(entries.Count * AscfFileFormat.IndexEntrySize);
+        var index = ReadSlice(encoded, ref position, indexLength);
+        ValidateIndexEntriesPage(index, entries.Count, entries, 0);
         var footerBytes = ReadSlice(encoded, ref position, AscfFileFormat.IndexFooterSize);
         var footer = AscfChunkIndexCodec.ReadFooter(footerBytes, indexOffset + indexLength + AscfFileFormat.IndexFooterSize);
         ValidateIndexFooter(footer, entries, rawSize, indexOffset);
-        ValidateIndexChecksum(footer, indexChecksum.GetCurrentHashAsUInt64());
+        ValidateIndexChecksum(footer, AscfChecksum.ComputeXxHash3(index));
     }
 
     private static async Task ReadAndValidateIndexAsync(
@@ -1968,6 +1967,27 @@ public static class AscfFileReader
         }
 
         var indexLength = checked((long)entries.Count * AscfFileFormat.IndexEntrySize);
+        if (transform is null && !writeWirePayload && entries.Count < FileFormatBuffers.IndexEntriesPerPage)
+        {
+            var length = (int)indexLength + AscfFileFormat.IndexFooterSize;
+            var trailer = ArrayPool<byte>.Shared.Rent(length);
+            try
+            {
+                await input.ReadExactlyAsync(trailer.AsMemory(0, length), token).ConfigureAwait(false);
+                var index = trailer.AsSpan(0, (int)indexLength);
+                ValidateIndexEntriesPage(index, entries.Count, entries, 0);
+                var trailerFooter = AscfChunkIndexCodec.ReadFooter(trailer.AsSpan((int)indexLength, AscfFileFormat.IndexFooterSize),
+                    indexOffset + length);
+                ValidateIndexFooter(trailerFooter, entries, rawSize, indexOffset);
+                ValidateIndexChecksum(trailerFooter, AscfChecksum.ComputeXxHash3(index));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(trailer);
+            }
+            return;
+        }
+
         var pageSize = FileFormatBuffers.GetIndexPageByteCount(entries.Count);
         var page = ArrayPool<byte>.Shared.Rent(pageSize);
         var indexChecksum = AscfChecksum.CreateIncrementalXxHash3();
@@ -1981,7 +2001,9 @@ public static class AscfFileReader
                 await input.ReadExactlyAsync(page.AsMemory(0, bytesThisPage), token).ConfigureAwait(false);
 
                 TransformIndexEntriesPage(page.AsSpan(0, bytesThisPage), entriesThisPage, transform);
-                ValidateIndexEntriesPage(page.AsSpan(0, bytesThisPage), entriesThisPage, entries, entryIndex, indexChecksum);
+                var indexPage = page.AsSpan(0, bytesThisPage);
+                ValidateIndexEntriesPage(indexPage, entriesThisPage, entries, entryIndex);
+                indexChecksum.Append(indexPage);
 
                 if (writeWirePayload)
                 {
@@ -2549,10 +2571,11 @@ public static class AscfFileReader
         CancellationToken token)
     {
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var maxStoredPayloadSize = fileHeader.RawChunkSize;
-        var compressedBuffer = ArrayPool<byte>.Shared.Rent(maxStoredPayloadSize);
-        var rawBuffer = ArrayPool<byte>.Shared.Rent(fileHeader.RawChunkSize);
-        var entries = new List<AscfChunkIndexEntry>(fileHeader.ChunkCount);
+        var chunkCapacity = (int)Math.Min(fileHeader.RawSize, fileHeader.RawChunkSize);
+        byte[]? compressedBuffer = null;
+        byte[]? rawBuffer = null;
+        var possibleChunks = Math.Max(0, input.Length - input.Position) / AscfFileFormat.ChunkHeaderSize;
+        var entries = new List<AscfChunkIndexEntry>((int)Math.Min(fileHeader.ChunkCount, Math.Min(possibleChunks, 1024)));
         try
         {
             long rawSize = 0;
@@ -2580,8 +2603,9 @@ public static class AscfFileReader
                     return new AscfPartialValidationResult(true, false, false, chunkIndex, rawSize, encodedOffset);
                 }
 
+                compressedBuffer ??= ArrayPool<byte>.Shared.Rent(chunkCapacity);
                 await input.ReadExactlyAsync(compressedBuffer.AsMemory(0, chunk.StoredLength), token).ConfigureAwait(false);
-                if (!TryValidateChunkPayload(chunk, compressedBuffer.AsSpan(0, chunk.StoredLength), rawBuffer))
+                if (!TryValidateChunkPayload(chunk, compressedBuffer.AsSpan(0, chunk.StoredLength), ref rawBuffer, chunkCapacity))
                 {
                     return new AscfPartialValidationResult(true, false, true, chunkIndex, rawSize, encodedOffset);
                 }
@@ -2618,12 +2642,14 @@ public static class AscfFileReader
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rawBuffer);
-            ArrayPool<byte>.Shared.Return(compressedBuffer);
+            if (rawBuffer is not null)
+                ArrayPool<byte>.Shared.Return(rawBuffer);
+            if (compressedBuffer is not null)
+                ArrayPool<byte>.Shared.Return(compressedBuffer);
         }
     }
 
-    private static bool TryValidateChunkPayload(AscfChunkHeader chunk, ReadOnlySpan<byte> stored, byte[] rawBuffer)
+    private static bool TryValidateChunkPayload(AscfChunkHeader chunk, ReadOnlySpan<byte> stored, ref byte[]? rawBuffer, int chunkCapacity)
     {
         try
         {
@@ -2633,6 +2659,7 @@ public static class AscfFileReader
                 return true;
             }
 
+            rawBuffer ??= ArrayPool<byte>.Shared.Rent(chunkCapacity);
             Lz4BlockCodec.Decode(stored, rawBuffer.AsSpan(0, chunk.RawLength), chunk.RawLength);
             ValidateRawChecksum(chunk, rawBuffer.AsSpan(0, chunk.RawLength));
             return true;
@@ -2685,13 +2712,11 @@ public static class AscfFileReader
         ReadOnlySpan<byte> page,
         int entryCount,
         List<AscfChunkIndexEntry> expectedEntries,
-        int entryOffset,
-        XxHash3 indexChecksum)
+        int entryOffset)
     {
         for (var i = 0; i < entryCount; i++)
         {
             var entryBytes = GetIndexEntryBytes(page, i);
-            indexChecksum.Append(entryBytes);
             ValidateIndexEntry(AscfChunkIndexCodec.ReadEntry(entryBytes), expectedEntries[entryOffset + i]);
         }
     }
@@ -2703,10 +2728,10 @@ public static class AscfFileReader
         int entryOffset,
         XxHash3 indexChecksum)
     {
+        indexChecksum.Append(page);
         for (var i = 0; i < entryCount; i++)
         {
             var entryBytes = GetIndexEntryBytes(page, i);
-            indexChecksum.Append(entryBytes);
             entries[entryOffset + i] = AscfChunkIndexCodec.ReadEntry(entryBytes);
         }
     }
@@ -2730,11 +2755,12 @@ public static class AscfFileReader
     private static Span<byte> GetIndexEntryBytes(Span<byte> page, int entryIndex)
         => page.Slice(checked(entryIndex * AscfFileFormat.IndexEntrySize), AscfFileFormat.IndexEntrySize);
 
-    private static async Task<AscfRawHashBytes> ComputeHashesAsync(Stream input, AscfRawHashAlgorithms algorithms, int bufferSize, CancellationToken token)
+    private static async Task<AscfRawHashBytes> ComputeHashesAsync(Stream input, AscfRawHashAlgorithms algorithms,
+        AscfReaderOptions options, CancellationToken token)
     {
+        var bufferSize = options.BufferSize;
         FileFormatBuffers.ValidateBufferSize(bufferSize, nameof(bufferSize));
-
-        using var hasher = CreateRawHasher(algorithms);
+        using var hasher = CreateRawHasher(algorithms, options);
         var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
         try
         {

@@ -7,6 +7,8 @@ namespace ASCF.Transcoding;
 
 public static class FileFormatTranscoder
 {
+    private const int _bufferedTranscodeLimit = 8 * 1024 * 1024;
+
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct ConvertResult(long RawSize, long StoredSize);
 
@@ -84,9 +86,24 @@ public static class FileFormatTranscoder
         CancellationToken token)
     {
         options.Validate();
-        if (await AscfFileReader.TryWriteStoredRawWrappedLz4Async(input, wrappedTempPath, options.AscfReader, token).ConfigureAwait(false) is { } storedRaw)
+        var stored = await AscfFileReader.TryWriteStoredRawWrappedLz4Async(input, wrappedTempPath, options.AscfReader, token)
+            .ConfigureAwait(false);
+        if (stored.Written is { } storedRaw)
         {
             return storedRaw;
+        }
+
+        if (stored.RawSize <= _bufferedTranscodeLimit &&
+            stored.RawSize <= options.AscfReader.MaxInMemoryDecodeBytes && stored.RawSize <= options.Lz4.MaxRawFileBytes &&
+            stored.RawSize < options.Lz4.MemoryMappedCompressionThreshold)
+        {
+            input.Position = 0;
+            var reader = options.AscfReader with { MaxInMemoryDecodeBytes = (int)stored.RawSize };
+            var raw = await AscfFileReader.DecodeStreamToArrayAsync(input, reader, token).ConfigureAwait(false);
+            ValidateConvertedRawSize(stored.RawSize, raw.Length);
+            var result = await WrappedLz4FileFormat.WriteFromRawMemoryAsync(
+                raw, wrappedTempPath, AscfRawHashAlgorithms.None, options.Lz4, token).ConfigureAwait(false);
+            return new WrappedLz4FileFormat.WriteResult(result.OriginalSize, result.CompressedSize);
         }
 
         var rawSize = await AscfFileReader.DecodeFileToFileParallelAsync(input, rawTempPath, options.AscfReader, token)
@@ -324,14 +341,18 @@ public static class FileFormatTranscoder
 
         if (ShouldDecodeWrappedPayloadInMemory(header, options))
         {
-            var raw = await DecodeWrappedPayloadToArrayAsync(input, header, token).ConfigureAwait(false);
-            using var rawStream = new MemoryStream(raw, writable: false);
-            if (computeHashes)
-                return await AscfFileWriter.WriteStreamToFileWithHashAsync(rawStream, ascfTempPath, options.AscfWriter, token)
+            var raw = ArrayPool<byte>.Shared.Rent(header.OutputLength);
+            try
+            {
+                await DecodeWrappedPayloadAsync(input, header, raw.AsMemory(0, header.OutputLength), token).ConfigureAwait(false);
+                using var rawStream = new MemoryStream(raw, 0, header.OutputLength, writable: false);
+                return await AscfFileWriter.WriteKnownStreamToFileAsync(rawStream, header.OutputLength, ascfTempPath, options.AscfWriter, token)
                     .ConfigureAwait(false);
-            var result = await AscfFileWriter.WriteStreamToFileAsync(rawStream, ascfTempPath, options.AscfWriter, token)
-                .ConfigureAwait(false);
-            return new AscfFileWriter.HashedWriteResult(default, result.RawSize, result.StoredSize);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(raw);
+            }
         }
 
         var extracted = await WrappedLz4FileFormat.ExtractToRawFileWithHashAsync(input, rawTempPath, AscfRawHashAlgorithms.None, options.Lz4, token)
@@ -349,8 +370,10 @@ public static class FileFormatTranscoder
     }
 
     private static bool ShouldDecodeWrappedPayloadInMemory(WrappedLz4FileFormat.Header header, FileFormatTranscodeOptions options)
-        => header.OutputLength <= options.AscfWriter.RawChunkSize
-            && header.OutputLength <= options.Lz4.MaxInMemoryDecodeBytes;
+        => header.OutputLength <= options.Lz4.MaxInMemoryDecodeBytes
+            && (header.OutputLength <= options.AscfWriter.RawChunkSize
+                || (header.OutputLength <= _bufferedTranscodeLimit
+                    && header.OutputLength < options.Lz4.MemoryMappedDecodeThreshold));
 
     private static async Task<T> RunWithRawTempFileAsync<T>(string outputPath, Func<string, Task<T>> action)
     {
@@ -365,9 +388,10 @@ public static class FileFormatTranscoder
         }
     }
 
-    private static async Task<byte[]> DecodeWrappedPayloadToArrayAsync(
+    private static async Task DecodeWrappedPayloadAsync(
         FileStream input,
         WrappedLz4FileFormat.Header header,
+        Memory<byte> raw,
         CancellationToken token)
     {
         input.Position = WrappedLz4FileFormat.HeaderSize;
@@ -375,9 +399,7 @@ public static class FileFormatTranscoder
         try
         {
             await input.ReadExactlyAsync(stored.AsMemory(0, header.InputLength), token).ConfigureAwait(false);
-            var raw = GC.AllocateUninitializedArray<byte>(header.OutputLength);
-            Lz4BlockCodec.Decode(stored.AsSpan(0, header.InputLength), raw, header.OutputLength);
-            return raw;
+            Lz4BlockCodec.Decode(stored.AsSpan(0, header.InputLength), raw.Span, header.OutputLength);
         }
         finally
         {

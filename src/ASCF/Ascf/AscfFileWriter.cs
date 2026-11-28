@@ -1,8 +1,8 @@
+using ASCF.Lz4;
+using ASCF.Util;
 using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
-using ASCF.Lz4;
-using ASCF.Util;
 
 namespace ASCF;
 
@@ -17,24 +17,21 @@ public static class AscfFileWriter
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct WriteOptions(
         AscfWriterOptions Format,
-        Func<int, CancellationToken, ValueTask>? WaitForBytes,
-        IProgress<long>? Progress,
-        AscfBufferTransform? Transform);
+        Func<int, CancellationToken, ValueTask>? WaitForBytes = null,
+        IProgress<long>? Progress = null,
+        AscfBufferTransform? Transform = null)
+    {
+        public long? KnownRawSize { get; init; }
+    }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct CompressedWriteResult(long RawSize, int ChunkCount, long EncodedOffset, List<AscfChunkIndexEntry> Entries, AscfRawHashBytes RawHashes);
+    private readonly record struct CompressedWriteResult(long RawSize, long EncodedOffset, List<AscfChunkIndexEntry> Entries, AscfRawHashBytes RawHashes);
 
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct CompressedReadResult(long RawSize, int ChunkCount);
 
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct EncodedChunkResult(int ChunkIndex, AscfChunkCompressor.EncodedChunk Chunk);
-
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct ChunkWriteResult(int RawLength, long EncodedLength);
-
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct CompressedWriteState(int NextChunkIndex, long WrittenRawSize, long EncodedOffset);
 
     private sealed class RawChunk(int chunkIndex, PooledBufferOwner raw) : IDisposable
     {
@@ -48,43 +45,51 @@ public static class AscfFileWriter
             => raw.Dispose();
     }
 
+    private sealed class CompressedChunkOutput(Stream destination, WriteOptions options, int? knownChunkCount)
+    {
+        private readonly byte[] _header = new byte[AscfFileFormat.ChunkHeaderSize];
+        private long _encodedOffset = AscfFileFormat.HeaderSize;
+        private readonly List<AscfChunkIndexEntry> _entries = new(knownChunkCount ?? 0);
+
+        public int? KnownChunkCount { get; } = knownChunkCount;
+        public int ChunkCount => _entries.Count;
+        public long RawSize { get; private set; }
+
+        public async Task WriteAsync(AscfChunkCompressor.EncodedChunk chunk, bool isFinal, CancellationToken token)
+        {
+            var chunkIndex = ChunkCount;
+            AscfChunkHeaderCodec.Write(_header, new AscfChunkHeader(chunkIndex, chunk.Method, RawSize, chunk.RawLength,
+                chunk.StoredLength, chunk.RawChecksum, chunk.StoredChecksum, AscfChunkHeaderCodec.GetFlags(isFinal)));
+            _entries.Add(new AscfChunkIndexEntry(chunkIndex, chunk.Method, RawSize, _encodedOffset, chunk.RawLength,
+                chunk.StoredLength, chunk.RawChecksum, chunk.StoredChecksum));
+            await WriteBytesAsync(destination, _header, options, token).ConfigureAwait(false);
+            await WriteBytesAsync(destination, chunk.Payload, options, token).ConfigureAwait(false);
+            RawSize += chunk.RawLength;
+            _encodedOffset += AscfFileFormat.ChunkHeaderSize + chunk.StoredLength;
+            options.Progress?.Report(RawSize);
+        }
+
+        public CompressedWriteResult Finish(AscfRawContentHasher? hasher)
+            => new(RawSize, _encodedOffset, _entries, hasher?.FinalizeHashes() ?? AscfRawHashBytes.Empty);
+    }
+
     public static Task<long> WriteFileAsync(string sourcePath, string outputPath, CancellationToken token)
         => WriteFileAsync(sourcePath, outputPath, AscfWriterOptions.Default, token);
 
     public static async Task<long> WriteFileAsync(string sourcePath, string outputPath, AscfWriterOptions options, CancellationToken token)
     {
         options.Validate();
-        using var stagedFile = FileFormatPaths.CreateStagedFile(outputPath);
-
-        long storedSize;
-        ValidateSourceFileRawSize(sourcePath, options);
-        var output = stagedFile.OpenSequentialWrite(options.BufferSize);
-        await using (output.ConfigureAwait(false))
-        {
-            await WriteFileAsync(sourcePath, output, options, token).ConfigureAwait(false);
-            storedSize = output.Length;
-        }
-
-        stagedFile.Commit();
-        return storedSize;
+        var result = await WriteFileToStagedPathAsync(sourcePath, outputPath, options, AscfRawHashAlgorithms.None, token)
+            .ConfigureAwait(false);
+        return result.StoredSize;
     }
 
     public static async Task<HashedWriteResult> WriteFileWithHashAsync(string sourcePath, string outputPath, AscfWriterOptions options, CancellationToken token)
     {
         ValidateHashOptions(options);
-        using var stagedFile = FileFormatPaths.CreateStagedFile(outputPath);
-
-        HashedWriteResult writeResult;
-        ValidateSourceFileRawSize(sourcePath, options);
-        var output = stagedFile.OpenSequentialWrite(options.BufferSize);
-        await using (output.ConfigureAwait(false))
-        {
-            var result = await WriteFileToStreamWithHashAsync(sourcePath, output, options, token).ConfigureAwait(false);
-            writeResult = new HashedWriteResult(result.Hashes, result.RawSize, output.Length);
-        }
-
-        stagedFile.Commit();
-        return writeResult;
+        var hashes = options.GetResultHashAlgorithms();
+        var result = await WriteFileToStagedPathAsync(sourcePath, outputPath, options, hashes, token).ConfigureAwait(false);
+        return new HashedWriteResult(GetResultHashes(result.RawHashes, hashes), result.RawSize, result.StoredSize);
     }
 
     public static Task WriteFileAsync(string sourcePath, Stream destination, CancellationToken token)
@@ -93,7 +98,7 @@ public static class AscfFileWriter
     public static async Task WriteFileAsync(string sourcePath, Stream destination, AscfWriterOptions options, CancellationToken token)
     {
         options.Validate();
-        await WriteFileInternalAsync(sourcePath, destination, new WriteOptions(options, null, null, null), requiredHashAlgorithms: AscfRawHashAlgorithms.None, token)
+        await WriteFileToStreamAsync(sourcePath, destination, new WriteOptions(options), token)
             .ConfigureAwait(false);
     }
 
@@ -117,64 +122,81 @@ public static class AscfFileWriter
     {
         formatOptions.Validate();
         var options = new WriteOptions(formatOptions, waitForBytes, progress, transform);
-        await WriteFileInternalAsync(sourcePath, destination, options, requiredHashAlgorithms: AscfRawHashAlgorithms.None, token)
+        await WriteFileToStreamAsync(sourcePath, destination, options, token)
             .ConfigureAwait(false);
     }
 
-    private static async Task<(AscfRawHashes Hashes, long RawSize)> WriteFileToStreamWithHashAsync(
+    private static async Task<(long RawSize, long StoredSize, AscfRawHashBytes RawHashes)> WriteFileToStagedPathAsync(
         string sourcePath,
-        Stream destination,
+        string outputPath,
         AscfWriterOptions options,
+        AscfRawHashAlgorithms requiredHashes,
         CancellationToken token)
     {
-        var result = await WriteFileInternalAsync(
-                sourcePath,
-                destination,
-                new WriteOptions(options, null, null, null),
-                options.GetResultHashAlgorithms(),
-                token)
-            .ConfigureAwait(false);
-        return (GetResultHashes(result.RawHashes, options.GetResultHashAlgorithms()), result.RawSize);
+        using var stagedFile = FileFormatPaths.CreateStagedFile(outputPath);
+        (long RawSize, long StoredSize, AscfRawHashBytes RawHashes) result;
+        var source = FileFormatStreams.OpenSequentialReadAsync(sourcePath, bufferSize: 1);
+        await using (source.ConfigureAwait(false))
+        {
+            var writeOptions = new WriteOptions(options) { KnownRawSize = source.Length };
+            result = await WriteCompressedStageAsync(source, stagedFile, writeOptions, requiredHashes, token).ConfigureAwait(false);
+        }
+
+        stagedFile.Commit();
+        return result;
     }
 
-    private static async Task<(long RawSize, AscfRawHashBytes RawHashes)> WriteFileInternalAsync(
+    public static async Task<HashedWriteResult> WriteStreamWithHashAsync(
+        Stream source, Stream destination, AscfWriterOptions options, CancellationToken token)
+    {
+        ValidateHashOptions(options);
+        if (!source.CanSeek || !source.CanRead)
+        {
+            throw new ArgumentException("The source must be readable and seekable.", nameof(source));
+        }
+        if (!destination.CanSeek || !destination.CanWrite || destination.Length != 0 || destination.Position != 0)
+        {
+            throw new ArgumentException("The destination must be empty, writable and seekable.", nameof(destination));
+        }
+
+        var hashes = options.GetResultHashAlgorithms();
+        var writeOptions = new WriteOptions(options) { KnownRawSize = source.Length - source.Position };
+        var result = await WriteCompressedStreamAsync(source, destination, writeOptions, hashes, token).ConfigureAwait(false);
+        return new HashedWriteResult(GetResultHashes(result.RawHashes, hashes), result.RawSize, destination.Length);
+    }
+
+    private static async Task WriteFileToStreamAsync(
         string sourcePath,
         Stream destination,
         WriteOptions options,
-        AscfRawHashAlgorithms requiredHashAlgorithms,
         CancellationToken token)
     {
-        var sourceInfo = new FileInfo(sourcePath);
-        ValidateRawSize(sourceInfo.Length, options.Format.MaxRawFileBytes);
-
-        var source = FileFormatStreams.OpenSequentialReadAsync(sourcePath, options.Format.BufferSize);
+        var source = FileFormatStreams.OpenSequentialReadAsync(sourcePath, bufferSize: 1);
         await using (source.ConfigureAwait(false))
         {
-            using var hasher = CreateRawHasher(options.Format.RawHashAlgorithms | requiredHashAlgorithms);
-            var chunkCount = AscfFileFormat.GetChunkCount(sourceInfo.Length, options.Format.RawChunkSize);
-            var streamId = GetStreamId(options.Format);
-            await WriteHeaderAsync(destination, sourceInfo.Length, options.Format.RawChunkSize, chunkCount, streamId, 0, options, token)
+            await WriteCompressedStreamAsync(source, destination, options with { KnownRawSize = source.Length },
+                    AscfRawHashAlgorithms.None, token)
                 .ConfigureAwait(false);
-            var result = await WriteCompressedChunksAsync(source, destination, hasher, knownChunkCount: chunkCount, options, token)
-                .ConfigureAwait(false);
-            if (result.RawSize != sourceInfo.Length)
-            {
-                throw new InvalidDataException($".ascf source size changed while writing (expected {sourceInfo.Length}, got {result.RawSize}).");
-            }
-
-            await WriteIndexAsync(destination, result.Entries, result.RawSize, result.EncodedOffset, options, token)
-                .ConfigureAwait(false);
-            await TryRewriteHeaderAsync(
-                    destination,
-                    result.RawSize,
-                    result.ChunkCount,
-                    streamId,
-                    GetHeaderRawHashes(result.RawHashes, options.Format),
-                    options,
-                    token)
-                .ConfigureAwait(false);
-            return (result.RawSize, result.RawHashes);
         }
+    }
+
+    private static async Task<CompressedWriteResult> WriteCompressedStreamAsync(
+        Stream source, Stream destination, WriteOptions options, AscfRawHashAlgorithms requiredHashes, CancellationToken token)
+    {
+        var format = options.Format;
+        ValidateSeekableStreamRawSize(source, options);
+        var rawSize = options.KnownRawSize;
+        int? chunkCount = rawSize is { } size ? AscfFileFormat.GetChunkCount(size, format.RawChunkSize) : null;
+        using var hasher = CreateRawHasher(format.RawHashAlgorithms | requiredHashes);
+        var streamId = GetStreamId(format);
+        await WriteHeaderAsync(destination, rawSize ?? 0, format.RawChunkSize, chunkCount ?? 0, streamId, 0, options, token)
+            .ConfigureAwait(false);
+        var result = await WriteCompressedChunksAsync(source, destination, hasher, chunkCount, options, token).ConfigureAwait(false);
+        await WriteIndexAsync(destination, result.Entries, result.RawSize, result.EncodedOffset, options, token).ConfigureAwait(false);
+        await TryRewriteHeaderAsync(destination, result.RawSize, result.Entries.Count, streamId,
+                GetHeaderRawHashes(result.RawHashes, format), options, token)
+            .ConfigureAwait(false);
+        return result;
     }
 
     public static Task<WriteResult> WriteStreamToFileAsync(Stream source, string outputPath, CancellationToken token)
@@ -183,7 +205,7 @@ public static class AscfFileWriter
     public static async Task<WriteResult> WriteStreamToFileAsync(Stream source, string outputPath, AscfWriterOptions options, CancellationToken token)
     {
         options.Validate();
-        var result = await WriteStreamToFileInternalAsync(source, outputPath, options, AscfRawHashAlgorithms.None, token)
+        var result = await WriteStagedCompressedAsync(source, outputPath, new WriteOptions(options), AscfRawHashAlgorithms.None, token)
             .ConfigureAwait(false);
         return new WriteResult(result.RawSize, result.StoredSize);
     }
@@ -191,47 +213,43 @@ public static class AscfFileWriter
     public static async Task<HashedWriteResult> WriteStreamToFileWithHashAsync(Stream source, string outputPath, AscfWriterOptions options, CancellationToken token)
     {
         ValidateHashOptions(options);
-        var result = await WriteStreamToFileInternalAsync(source, outputPath, options, options.GetResultHashAlgorithms(), token)
-            .ConfigureAwait(false);
-        return new HashedWriteResult(GetResultHashes(result.RawHashes, options.GetResultHashAlgorithms()), result.RawSize, result.StoredSize);
+        var hashes = options.GetResultHashAlgorithms();
+        var result = await WriteStagedCompressedAsync(source, outputPath, new WriteOptions(options), hashes, token).ConfigureAwait(false);
+        return new HashedWriteResult(GetResultHashes(result.RawHashes, hashes), result.RawSize, result.StoredSize);
     }
 
-    private static async Task<(long RawSize, long StoredSize, AscfRawHashBytes RawHashes)> WriteStreamToFileInternalAsync(
+    internal static async Task<HashedWriteResult> WriteKnownStreamToFileAsync(
+        Stream source, long rawSize, string outputPath, AscfWriterOptions options, CancellationToken token)
+    {
+        var hashes = options.GetResultHashAlgorithms();
+        var writeOptions = new WriteOptions(options) { KnownRawSize = rawSize };
+        var result = await WriteStagedCompressedAsync(source, outputPath, writeOptions, hashes, token).ConfigureAwait(false);
+        return new HashedWriteResult(GetResultHashes(result.RawHashes, hashes), result.RawSize, result.StoredSize);
+    }
+
+    private static async Task<(long RawSize, long StoredSize, AscfRawHashBytes RawHashes)> WriteStagedCompressedAsync(
         Stream source,
         string outputPath,
-        AscfWriterOptions options,
-        AscfRawHashAlgorithms requiredHashAlgorithms,
+        WriteOptions options,
+        AscfRawHashAlgorithms requiredHashes,
         CancellationToken token)
     {
         using var stagedFile = FileFormatPaths.CreateStagedFile(outputPath);
-
-        (long RawSize, long StoredSize, AscfRawHashBytes RawHashes) result;
-        ValidateSeekableStreamRawSize(source, options);
-        var output = stagedFile.OpenSequentialWrite(options.BufferSize);
-        await using (output.ConfigureAwait(false))
-        using (var hasher = CreateRawHasher(options.RawHashAlgorithms | requiredHashAlgorithms))
-        {
-            var streamId = GetStreamId(options);
-            var writeOptions = new WriteOptions(options, null, null, null);
-            await WriteHeaderAsync(output, 0, options.RawChunkSize, 0, streamId, 0, writeOptions, token).ConfigureAwait(false);
-            var written = await WriteCompressedChunksAsync(source, output, hasher, knownChunkCount: null, writeOptions, token).ConfigureAwait(false);
-            ValidateRawSize(written.RawSize, options.MaxRawFileBytes);
-            await WriteIndexAsync(output, written.Entries, written.RawSize, written.EncodedOffset, writeOptions, token).ConfigureAwait(false);
-            await RewriteHeaderAsync(
-                    output,
-                    written.RawSize,
-                    options.RawChunkSize,
-                    written.ChunkCount,
-                    streamId,
-                    output.Length,
-                    GetHeaderRawHashes(written.RawHashes, options),
-                    token)
-                .ConfigureAwait(false);
-            result = (written.RawSize, output.Length, written.RawHashes);
-        }
-
+        var result = await WriteCompressedStageAsync(source, stagedFile, options, requiredHashes, token).ConfigureAwait(false);
         stagedFile.Commit();
         return result;
+    }
+
+    private static async Task<(long RawSize, long StoredSize, AscfRawHashBytes RawHashes)> WriteCompressedStageAsync(
+        Stream source, FileFormatPaths.StagedFile stagedFile, WriteOptions options,
+        AscfRawHashAlgorithms requiredHashes, CancellationToken token)
+    {
+        var output = stagedFile.OpenSequentialWrite(options.Format.BufferSize);
+        await using (output.ConfigureAwait(false))
+        {
+            var written = await WriteCompressedStreamAsync(source, output, options, requiredHashes, token).ConfigureAwait(false);
+            return (written.RawSize, output.Length, written.RawHashes);
+        }
     }
 
     public static Task<long> WriteStoredRawFileAsync(
@@ -338,8 +356,7 @@ public static class AscfFileWriter
                 var writeOptions = new WriteOptions(options, null, null, null);
                 await WriteHeaderAsync(output, rawLength, options.RawChunkSize, chunkCount, streamId, 0, writeOptions, token).ConfigureAwait(false);
                 var entries = await WriteStoredRawChunksAsync(source, output, rawLength, chunkCount, options.RawChunkSize, hasher, token).ConfigureAwait(false);
-                var indexOffset = GetEncodedOffset(entries);
-                await WriteIndexAsync(output, entries, rawLength, indexOffset, writeOptions, token).ConfigureAwait(false);
+                await WriteIndexAsync(output, entries, rawLength, output.Position, writeOptions, token).ConfigureAwait(false);
                 var rawHashes = hasher?.FinalizeHashes() ?? AscfRawHashBytes.Empty;
                 await RewriteHeaderAsync(
                         output,
@@ -382,8 +399,7 @@ public static class AscfFileWriter
             var writeOptions = new WriteOptions(options, null, null, null);
             await WriteHeaderAsync(output, rawLength, options.RawChunkSize, chunkCount, streamId, 0, writeOptions, token).ConfigureAwait(false);
             var entries = await WriteStoredRawChunksAsync(source, output, rawLength, chunkCount, options.RawChunkSize, hasher, token).ConfigureAwait(false);
-            var indexOffset = GetEncodedOffset(entries);
-            await WriteIndexAsync(output, entries, rawLength, indexOffset, writeOptions, token).ConfigureAwait(false);
+            await WriteIndexAsync(output, entries, rawLength, output.Position, writeOptions, token).ConfigureAwait(false);
             var rawHashes = hasher?.FinalizeHashes() ?? AscfRawHashBytes.Empty;
             await RewriteHeaderAsync(
                     output,
@@ -414,7 +430,7 @@ public static class AscfFileWriter
     {
         var remaining = rawLength;
         var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var chunkBuffer = ArrayPool<byte>.Shared.Rent(rawChunkSize);
+        byte[] chunkBuffer = rawLength == 0 ? [] : ArrayPool<byte>.Shared.Rent((int)Math.Min(rawLength, rawChunkSize));
         var chunkIndex = 0;
         long rawOffset = 0;
         long chunkOffset = AscfFileFormat.HeaderSize;
@@ -438,7 +454,8 @@ public static class AscfFileWriter
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(chunkBuffer);
+            if (chunkBuffer.Length > 0)
+                ArrayPool<byte>.Shared.Return(chunkBuffer);
         }
     }
 
@@ -492,22 +509,19 @@ public static class AscfFileWriter
         CancellationToken token)
     {
         var workerCount = options.Format.GetCompressionWorkerCount();
+        if (knownChunkCount is { } chunkCount)
+        {
+            workerCount = Math.Clamp(chunkCount, 1, workerCount);
+        }
+        var output = new CompressedChunkOutput(destination, options, knownChunkCount);
         if (workerCount == 1)
         {
-            var inlineResult = await WriteCompressedChunksInlineAsync(source, destination, hasher, knownChunkCount, options, token).ConfigureAwait(false);
-            var inlineHashes = hasher?.FinalizeHashes() ?? AscfRawHashBytes.Empty;
-            return inlineResult with
-            {
-                RawHashes = inlineHashes
-            };
+            await WriteCompressedChunksInlineAsync(source, output, hasher, options, token).ConfigureAwait(false);
+            return output.Finish(hasher);
         }
 
         var maxUsefulCompressedLength = Lz4BlockCodec.MaxUsefulCompressedLength(options.Format.RawChunkSize);
-        var pipelineChunkLimit = options.Format.GetCompressionPipelineChunkLimit();
-        var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var entries = knownChunkCount.HasValue
-            ? new List<AscfChunkIndexEntry>(knownChunkCount.Value)
-            : [];
+        var pipelineChunkLimit = options.Format.GetCompressionPipelineChunkLimit(workerCount);
         var rawChunks = Channel.CreateBounded<RawChunk>(
             new BoundedChannelOptions(pipelineChunkLimit)
             {
@@ -530,113 +544,55 @@ public static class AscfFileWriter
         var completionTask = CompleteEncodedChunksWhenWorkersFinishAsync(rawChunks.Writer, encodedChunks.Writer, workerTasks);
         try
         {
-            var result = await WriteCompressedResultsAsync(
-                    destination,
-                    chunkHeader,
-                    encodedChunks.Reader,
-                    producerTask,
-                    knownChunkCount,
-                    pipelineSlots,
-                    entries,
-                    options,
-                    pipelineToken)
+            await WriteCompressedResultsAsync(output, encodedChunks.Reader, producerTask, pipelineSlots, pipelineToken)
                 .ConfigureAwait(false);
             await completionTask.ConfigureAwait(false);
-            var rawHashes = hasher?.FinalizeHashes() ?? AscfRawHashBytes.Empty;
-            return result with
-            {
-                RawHashes = rawHashes
-            };
+            return output.Finish(hasher);
         }
         catch
         {
-            await pipelineCancellation.CancelAsync().ConfigureAwait(false);
+            var cancellation = pipelineCancellation.CancelAsync();
             rawChunks.Writer.TryComplete();
             encodedChunks.Writer.TryComplete();
-            await ObservePipelineAsync(producerTask, completionTask).ConfigureAwait(false);
-            DrainRawChunks(rawChunks.Reader, pipelineSlots);
+            await ObservePipelineTaskAsync(Task.WhenAll(cancellation, producerTask, completionTask)).ConfigureAwait(false);
+            DisposeQueuedCompressionBuffers(rawChunks.Reader, encodedChunks.Reader, pipelineSlots);
             throw;
         }
     }
 
-    private static async Task<CompressedWriteResult> WriteCompressedChunksInlineAsync(
+    private static async Task WriteCompressedChunksInlineAsync(
         Stream source,
-        Stream destination,
+        CompressedChunkOutput output,
         AscfRawContentHasher? hasher,
-        int? knownChunkCount,
         WriteOptions options,
         CancellationToken token)
     {
         var maxUsefulCompressedLength = Lz4BlockCodec.MaxUsefulCompressedLength(options.Format.RawChunkSize);
-        var chunkHeader = new byte[AscfFileFormat.ChunkHeaderSize];
-        var entries = knownChunkCount.HasValue
-            ? new List<AscfChunkIndexEntry>(knownChunkCount.Value)
-            : [];
         AscfChunkCompressor.EncodedChunk? pendingChunk = null;
         try
         {
             long rawSize = 0;
-            long writtenRawSize = 0;
-            long encodedOffset = AscfFileFormat.HeaderSize;
             while (true)
             {
-                var nextChunk = await ReadCompressedChunkInlineAsync(source, hasher, rawSize, maxUsefulCompressedLength, options, token).ConfigureAwait(false);
-                if (nextChunk == null)
-                {
-                    break;
-                }
-
-                rawSize += nextChunk.RawLength;
+                using var next = await ReadNextRawChunkAsync(source, 0, rawSize, hasher, options, token).ConfigureAwait(false);
                 if (pendingChunk != null)
                 {
-                    var written = await WriteEncodedChunkAsync(destination, chunkHeader, pendingChunk, entries.Count, writtenRawSize, encodedOffset, isFinalChunk: false, entries, options, token)
-                        .ConfigureAwait(false);
+                    await output.WriteAsync(pendingChunk, isFinal: next is null, token).ConfigureAwait(false);
                     pendingChunk.Dispose();
                     pendingChunk = null;
-                    writtenRawSize += written.RawLength;
-                    encodedOffset += written.EncodedLength;
-                    options.Progress?.Report(writtenRawSize);
                 }
 
-                pendingChunk = nextChunk;
-            }
+                if (next is null)
+                    return;
 
-            if (pendingChunk != null)
-            {
-                var written = await WriteEncodedChunkAsync(destination, chunkHeader, pendingChunk, entries.Count, writtenRawSize, encodedOffset, isFinalChunk: true, entries, options, token)
-                    .ConfigureAwait(false);
-                pendingChunk.Dispose();
-                pendingChunk = null;
-                writtenRawSize += written.RawLength;
-                encodedOffset += written.EncodedLength;
-                options.Progress?.Report(writtenRawSize);
+                rawSize += next.RawLength;
+                pendingChunk = AscfChunkCompressor.Encode(next.TakeBuffer(), next.RawLength, maxUsefulCompressedLength);
             }
-
-            return new CompressedWriteResult(rawSize, entries.Count, encodedOffset, entries, AscfRawHashBytes.Empty);
         }
-        catch
+        finally
         {
             pendingChunk?.Dispose();
-            throw;
         }
-    }
-
-    private static async Task<AscfChunkCompressor.EncodedChunk?> ReadCompressedChunkInlineAsync(
-        Stream source,
-        AscfRawContentHasher? hasher,
-        long currentRawSize,
-        int maxUsefulCompressedLength,
-        WriteOptions options,
-        CancellationToken token)
-    {
-        using var rawChunk = await ReadNextRawChunkAsync(source, chunkIndex: 0, currentRawSize, hasher, options, token)
-            .ConfigureAwait(false);
-        if (rawChunk == null)
-        {
-            return null;
-        }
-
-        return AscfChunkCompressor.Encode(rawChunk.TakeBuffer(), rawChunk.RawLength, maxUsefulCompressedLength);
     }
 
     private static async Task<CompressedReadResult> ReadRawChunksForCompressionAsync(
@@ -653,23 +609,20 @@ public static class AscfFileWriter
         {
             while (true)
             {
-                var rawChunk = await ReadNextRawChunkAsync(source, chunkIndex, rawSize, hasher, options, token)
-                    .ConfigureAwait(false);
-                if (rawChunk == null)
-                {
-                    rawChunks.TryComplete();
-                    return new CompressedReadResult(rawSize, chunkIndex);
-                }
-
+                await pipelineSlots.WaitAsync(token).ConfigureAwait(false);
+                RawChunk? rawChunk = null;
                 var queued = false;
-                var slotAcquired = false;
                 try
                 {
-                    await pipelineSlots.WaitAsync(token).ConfigureAwait(false);
-                    slotAcquired = true;
+                    rawChunk = await ReadNextRawChunkAsync(source, chunkIndex, rawSize, hasher, options, token).ConfigureAwait(false);
+                    if (rawChunk == null)
+                    {
+                        rawChunks.TryComplete();
+                        return new CompressedReadResult(rawSize, chunkIndex);
+                    }
+
                     await rawChunks.WriteAsync(rawChunk, token).ConfigureAwait(false);
                     queued = true;
-                    slotAcquired = false;
                     rawSize += rawChunk.RawLength;
                     chunkIndex++;
                 }
@@ -677,11 +630,7 @@ public static class AscfFileWriter
                 {
                     if (!queued)
                     {
-                        rawChunk.Dispose();
-                    }
-
-                    if (slotAcquired)
-                    {
+                        rawChunk?.Dispose();
                         pipelineSlots.Release();
                     }
                 }
@@ -702,12 +651,21 @@ public static class AscfFileWriter
         WriteOptions options,
         CancellationToken token)
     {
-        byte[]? rawBuffer = ArrayPool<byte>.Shared.Rent(options.Format.RawChunkSize);
+        var knownRawSize = options.KnownRawSize;
+        var readSize = knownRawSize is { } knownSize
+            ? (int)Math.Min(options.Format.RawChunkSize, knownSize - currentRawSize)
+            : options.Format.RawChunkSize;
+        var readCapacity = Math.Max(1, readSize);
+        byte[]? rawBuffer = ArrayPool<byte>.Shared.Rent(readCapacity);
         try
         {
             var read = await FileFormatStreamReader
-                .ReadUpToAsync(source, rawBuffer.AsMemory(0, options.Format.RawChunkSize), token)
+                .ReadUpToAsync(source, rawBuffer.AsMemory(0, readCapacity), token)
                 .ConfigureAwait(false);
+            if (knownRawSize is { } expectedSize && read != readSize)
+            {
+                throw new InvalidDataException($".ascf source size changed while writing (expected {expectedSize}, read {currentRawSize + read} bytes).");
+            }
             if (read == 0)
             {
                 return null;
@@ -795,23 +753,15 @@ public static class AscfFileWriter
         }
     }
 
-    private static async Task<CompressedWriteResult> WriteCompressedResultsAsync(
-        Stream destination,
-        byte[] chunkHeader,
+    private static async Task WriteCompressedResultsAsync(
+        CompressedChunkOutput output,
         ChannelReader<EncodedChunkResult> encodedChunks,
         Task<CompressedReadResult> producerTask,
-        int? knownChunkCount,
         SemaphoreSlim pipelineSlots,
-        List<AscfChunkIndexEntry> entries,
-        WriteOptions options,
         CancellationToken token)
     {
         var pendingChunks = new Dictionary<int, AscfChunkCompressor.EncodedChunk>();
-        var readResult = default(CompressedReadResult?);
         var highestCompletedChunkIndex = -1;
-        long writtenRawSize = 0;
-        long encodedOffset = AscfFileFormat.HeaderSize;
-        var nextChunkIndex = 0;
         try
         {
             await foreach (var result in encodedChunks.ReadAllAsync(token).ConfigureAwait(false))
@@ -828,54 +778,19 @@ public static class AscfFileWriter
                     throw;
                 }
 
-                if (producerTask.IsCompletedSuccessfully)
-                {
-                    readResult = producerTask.Result;
-                }
-
-                var state = await WriteReadyCompressedChunksAsync(
-                        destination,
-                        chunkHeader,
-                        pendingChunks,
-                        knownChunkCount,
-                        readResult,
-                        highestCompletedChunkIndex,
-                        nextChunkIndex,
-                        pipelineSlots,
-                        writtenRawSize,
-                        encodedOffset,
-                        entries,
-                        options,
-                        token)
+                int? chunkCount = output.KnownChunkCount ?? (producerTask.IsCompletedSuccessfully ? producerTask.Result.ChunkCount : null);
+                await WriteReadyCompressedChunksAsync(output, pendingChunks, chunkCount, highestCompletedChunkIndex, pipelineSlots, token)
                     .ConfigureAwait(false);
-                nextChunkIndex = state.NextChunkIndex;
-                writtenRawSize = state.WrittenRawSize;
-                encodedOffset = state.EncodedOffset;
             }
 
-            readResult = await producerTask.ConfigureAwait(false);
-            var finalState = await WriteReadyCompressedChunksAsync(
-                    destination,
-                    chunkHeader,
-                    pendingChunks,
-                    knownChunkCount,
-                    readResult,
-                    highestCompletedChunkIndex,
-                    nextChunkIndex,
-                    pipelineSlots,
-                    writtenRawSize,
-                    encodedOffset,
-                    entries,
-                    options,
-                    token)
+            var readResult = await producerTask.ConfigureAwait(false);
+            await WriteReadyCompressedChunksAsync(output, pendingChunks, readResult.ChunkCount, highestCompletedChunkIndex, pipelineSlots, token)
                 .ConfigureAwait(false);
 
-            if (pendingChunks.Count != 0 || finalState.NextChunkIndex != readResult.Value.ChunkCount)
+            if (pendingChunks.Count != 0 || output.ChunkCount != readResult.ChunkCount || output.RawSize != readResult.RawSize)
             {
                 throw new InvalidDataException(".ascf compression pipeline ended with missing chunks.");
             }
-
-            return new CompressedWriteResult(readResult.Value.RawSize, readResult.Value.ChunkCount, finalState.EncodedOffset, entries, AscfRawHashBytes.Empty);
         }
         catch
         {
@@ -885,121 +800,48 @@ public static class AscfFileWriter
                 pipelineSlots.Release();
             }
 
-            while (encodedChunks.TryRead(out var result))
-            {
-                result.Chunk.Dispose();
-                pipelineSlots.Release();
-            }
-
             throw;
         }
     }
 
-    private static async Task<CompressedWriteState> WriteReadyCompressedChunksAsync(
-        Stream destination,
-        byte[] chunkHeader,
+    private static async Task WriteReadyCompressedChunksAsync(
+        CompressedChunkOutput output,
         Dictionary<int, AscfChunkCompressor.EncodedChunk> pendingChunks,
-        int? knownChunkCount,
-        CompressedReadResult? readResult,
+        int? totalChunkCount,
         int highestCompletedChunkIndex,
-        int nextChunkIndex,
         SemaphoreSlim pipelineSlots,
-        long writtenRawSize,
-        long encodedOffset,
-        List<AscfChunkIndexEntry> entries,
-        WriteOptions options,
         CancellationToken token)
     {
-        while (pendingChunks.Remove(nextChunkIndex, out var chunk))
+        while ((totalChunkCount.HasValue || highestCompletedChunkIndex > output.ChunkCount)
+               && pendingChunks.Remove(output.ChunkCount, out var chunk))
         {
-            var totalChunkCount = knownChunkCount ?? readResult?.ChunkCount;
-            if (!totalChunkCount.HasValue && highestCompletedChunkIndex <= nextChunkIndex)
-            {
-                pendingChunks.Add(nextChunkIndex, chunk);
-                return new CompressedWriteState(nextChunkIndex, writtenRawSize, encodedOffset);
-            }
-
-            var isFinalChunk = totalChunkCount.HasValue && nextChunkIndex == totalChunkCount.Value - 1;
             try
             {
                 using (chunk)
                 {
-                    var written = await WriteEncodedChunkAsync(
-                            destination,
-                            chunkHeader,
-                            chunk,
-                            nextChunkIndex,
-                            writtenRawSize,
-                            encodedOffset,
-                            isFinalChunk,
-                            entries,
-                            options,
-                            token)
-                        .ConfigureAwait(false);
-                    writtenRawSize += written.RawLength;
-                    encodedOffset += written.EncodedLength;
-                    options.Progress?.Report(writtenRawSize);
+                    var isFinal = totalChunkCount is { } count && output.ChunkCount == count - 1;
+                    await output.WriteAsync(chunk, isFinal, token).ConfigureAwait(false);
                 }
             }
             finally
             {
                 pipelineSlots.Release();
             }
-
-            nextChunkIndex++;
         }
-
-        return new CompressedWriteState(nextChunkIndex, writtenRawSize, encodedOffset);
     }
 
-    private static async Task<ChunkWriteResult> WriteEncodedChunkAsync(
-        Stream destination,
-        byte[] chunkHeader,
-        AscfChunkCompressor.EncodedChunk chunk,
-        int chunkIndex,
-        long rawOffset,
-        long chunkOffset,
-        bool isFinalChunk,
-        List<AscfChunkIndexEntry> entries,
-        WriteOptions options,
-        CancellationToken token)
-    {
-        AscfChunkHeaderCodec.Write(
-            chunkHeader,
-            new AscfChunkHeader(
-                chunkIndex,
-                chunk.Method,
-                rawOffset,
-                chunk.RawLength,
-                chunk.StoredLength,
-                chunk.RawChecksum,
-                chunk.StoredChecksum,
-                AscfChunkHeaderCodec.GetFlags(isFinalChunk)));
-        entries.Add(new AscfChunkIndexEntry(
-            chunkIndex,
-            chunk.Method,
-            rawOffset,
-            chunkOffset,
-            chunk.RawLength,
-            chunk.StoredLength,
-            chunk.RawChecksum,
-            chunk.StoredChecksum));
-        await WriteBytesAsync(destination, chunkHeader.AsMemory(0, chunkHeader.Length), options, token).ConfigureAwait(false);
-        await WriteBytesAsync(destination, chunk.Payload, options, token).ConfigureAwait(false);
-        return new ChunkWriteResult(chunk.RawLength, AscfFileFormat.ChunkHeaderSize + chunk.StoredLength);
-    }
-
-    private static async Task ObservePipelineAsync(Task producerTask, Task completionTask)
-    {
-        await ObservePipelineTaskAsync(producerTask).ConfigureAwait(false);
-        await ObservePipelineTaskAsync(completionTask).ConfigureAwait(false);
-    }
-
-    private static void DrainRawChunks(ChannelReader<RawChunk> rawChunks, SemaphoreSlim pipelineSlots)
+    private static void DisposeQueuedCompressionBuffers(ChannelReader<RawChunk> rawChunks,
+        ChannelReader<EncodedChunkResult> encodedChunks, SemaphoreSlim pipelineSlots)
     {
         while (rawChunks.TryRead(out var rawChunk))
         {
             rawChunk.Dispose();
+            pipelineSlots.Release();
+        }
+
+        while (encodedChunks.TryRead(out var result))
+        {
+            result.Chunk.Dispose();
             pipelineSlots.Release();
         }
     }
@@ -1083,11 +925,11 @@ public static class AscfFileWriter
             {
                 var slot = page.AsSpan(used, AscfFileFormat.IndexEntrySize);
                 AscfChunkIndexCodec.WriteEntry(slot, entry);
-                indexChecksum.Append(slot);
                 used += AscfFileFormat.IndexEntrySize;
 
                 if (used == pageSize)
                 {
+                    indexChecksum.Append(page.AsSpan(0, used));
                     await WriteBytesAsync(destination, page.AsMemory(0, used), options, token).ConfigureAwait(false);
                     used = 0;
                 }
@@ -1095,6 +937,7 @@ public static class AscfFileWriter
 
             if (used > 0)
             {
+                indexChecksum.Append(page.AsSpan(0, used));
                 await WriteBytesAsync(destination, page.AsMemory(0, used), options, token).ConfigureAwait(false);
             }
 
@@ -1106,17 +949,6 @@ public static class AscfFileWriter
         {
             ArrayPool<byte>.Shared.Return(page);
         }
-    }
-
-    private static long GetEncodedOffset(IEnumerable<AscfChunkIndexEntry> entries)
-    {
-        long encodedOffset = AscfFileFormat.HeaderSize;
-        foreach (var entry in entries)
-        {
-            encodedOffset += AscfFileFormat.ChunkHeaderSize + entry.StoredLength;
-        }
-
-        return encodedOffset;
     }
 
     private static AscfRawContentHasher? CreateRawHasher(AscfRawHashAlgorithms algorithms)
@@ -1143,21 +975,20 @@ public static class AscfFileWriter
     private static AscfRawHashes GetResultHashes(AscfRawHashBytes rawHashes, AscfRawHashAlgorithms algorithms)
         => rawHashes.Filter(algorithms).ToPublic();
 
-    private static void ValidateSourceFileRawSize(string sourcePath, AscfWriterOptions options)
+    private static void ValidateSeekableStreamRawSize(Stream source, WriteOptions options)
     {
-        var sourceInfo = new FileInfo(sourcePath);
-        ValidateRawSize(sourceInfo.Length, options.MaxRawFileBytes);
-    }
-
-    private static void ValidateSeekableStreamRawSize(Stream source, AscfWriterOptions options)
-    {
+        if (options.KnownRawSize is { } knownSize)
+        {
+            ValidateRawSize(knownSize, options.Format.MaxRawFileBytes);
+            return;
+        }
         if (!source.CanSeek)
         {
             return;
         }
 
         var rawSize = Math.Max(0, checked(source.Length - source.Position));
-        ValidateRawSize(rawSize, options.MaxRawFileBytes);
+        ValidateRawSize(rawSize, options.Format.MaxRawFileBytes);
     }
 
     private static void ValidateKnownStreamRawSize(Stream source, long rawLength)

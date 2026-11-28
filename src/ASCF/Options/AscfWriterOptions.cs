@@ -25,15 +25,10 @@ public sealed record AscfWriterOptions
             nameof(CompressionWorkerCount),
             nameof(MaxCompressionWorkerCount));
 
-    internal int GetCompressionPipelineChunkLimit()
+    internal int GetCompressionPipelineChunkLimit(int? workerCount = null)
     {
-        if (MaxCompressionPipelineBytes <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(MaxCompressionPipelineBytes), MaxCompressionPipelineBytes, "Compression pipeline byte limit must be positive.");
-        }
-
-        var workerCount = GetCompressionWorkerCount();
-        if (workerCount == 1)
+        var workers = workerCount ?? GetCompressionWorkerCount();
+        if (workers == 1)
         {
             return 1;
         }
@@ -43,7 +38,7 @@ public sealed record AscfWriterOptions
             bytesPerChunk,
             MaxCompressionPipelineBytes,
             minItemCount: 2,
-            maxItemCount: checked((long)workerCount * 2),
+            maxItemCount: checked((long)workers * 2),
             nameof(MaxCompressionPipelineBytes));
     }
 
@@ -65,6 +60,11 @@ public sealed record AscfWriterOptions
         FileFormatBuffers.ValidateBufferSize(BufferSize, nameof(BufferSize));
         ValidateRawHashAlgorithms(RawHashAlgorithms);
         ValidateResultHashAlgorithms(ResultHashAlgorithms);
+        if (MaxCompressionPipelineBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxCompressionPipelineBytes), MaxCompressionPipelineBytes, "Compression pipeline byte limit must be positive.");
+        }
+
         GetCompressionPipelineChunkLimit();
     }
 

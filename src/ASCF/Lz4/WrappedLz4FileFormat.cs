@@ -932,15 +932,25 @@ public static class WrappedLz4FileFormat
         CancellationToken token)
     {
         var raw = await File.ReadAllBytesAsync(sourcePath, token).ConfigureAwait(false);
+        return await WriteFromRawMemoryAsync(raw, outputPath, algorithms, options, token).ConfigureAwait(false);
+    }
+
+    internal static async Task<HashedWriteResult> WriteFromRawMemoryAsync(
+        ReadOnlyMemory<byte> raw,
+        string outputPath,
+        AscfRawHashAlgorithms algorithms,
+        Lz4FormatOptions options,
+        CancellationToken token)
+    {
         using var hasher = AscfRawContentHasher.Create(algorithms);
-        hasher?.AppendData(raw);
+        hasher?.AppendData(raw.Span);
         var maxCompressedLength = Lz4BlockCodec.MaxUsefulCompressedLength(raw.Length);
         var storedBuffer = maxCompressedLength == 0 ? Array.Empty<byte>() : ArrayPool<byte>.Shared.Rent(maxCompressedLength);
         try
         {
-            var encoded = EncodeWrappedPayload(raw, storedBuffer.AsSpan(0, maxCompressedLength));
+            var encoded = EncodeWrappedPayload(raw.Span, storedBuffer.AsSpan(0, maxCompressedLength));
             var payload = encoded.StoresRaw
-                ? raw.AsMemory(0, raw.Length)
+                ? raw
                 : storedBuffer.AsMemory(0, encoded.StoredLength);
 
             var header = new byte[HeaderSize];
@@ -955,7 +965,7 @@ public static class WrappedLz4FileFormat
             }
 
             staged.Commit();
-            return new HashedWriteResult(FinalizeRawHashes(hasher), raw.LongLength, HeaderSize + encoded.StoredLength);
+            return new HashedWriteResult(FinalizeRawHashes(hasher), raw.Length, HeaderSize + encoded.StoredLength);
         }
         finally
         {

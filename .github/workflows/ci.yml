@@ -8,7 +8,10 @@ on:
 
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -17,4 +20,4 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - run: dotnet test .\ASCF.slnx --configuration Release
+      - run: dotnet test ASCF.slnx --configuration Release

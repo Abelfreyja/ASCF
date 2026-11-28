@@ -1,5 +1,7 @@
-using System.Security.Cryptography;
+extern alias NativeBlake3;
 using Blake3;
+using System.Security.Cryptography;
+using NativeHasher = NativeBlake3::Blake3.Hasher;
 
 namespace ASCF;
 
@@ -7,24 +9,32 @@ internal sealed class AscfRawContentHasher : IDisposable
 {
     private readonly IncrementalHash? _sha1;
     private readonly Hasher? _blake3;
+    private NativeHasher? _nativeBlake3;
 
-    private AscfRawContentHasher(AscfRawHashAlgorithms algorithms)
+    private AscfRawContentHasher(AscfRawHashAlgorithms algorithms, bool preferNativeBlake3)
     {
         _sha1 = AscfRawHashAlgorithmFlags.Has(algorithms, AscfRawHashAlgorithms.Sha1)
             ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1)
             : null;
-        _blake3 = AscfRawHashAlgorithmFlags.Has(algorithms, AscfRawHashAlgorithms.Blake3)
-            ? AscfBlake3.CreateHasher()
-            : null;
+        if (AscfRawHashAlgorithmFlags.Has(algorithms, AscfRawHashAlgorithms.Blake3))
+        {
+            if (preferNativeBlake3)
+                _nativeBlake3 = AscfNativeBlake3.TryCreate();
+            if (_nativeBlake3 is null)
+                _blake3 = AscfBlake3.CreateHasher();
+        }
     }
 
-    public static AscfRawContentHasher? Create(AscfRawHashAlgorithms algorithms)
-        => algorithms == AscfRawHashAlgorithms.None ? null : new AscfRawContentHasher(algorithms);
+    public static AscfRawContentHasher? Create(AscfRawHashAlgorithms algorithms, bool preferNativeBlake3 = false)
+        => algorithms == AscfRawHashAlgorithms.None ? null : new AscfRawContentHasher(algorithms, preferNativeBlake3);
 
     public void AppendData(ReadOnlySpan<byte> data)
     {
         _sha1?.AppendData(data);
-        _blake3?.Update(data);
+        if (_nativeBlake3 is { } native)
+            native.Update(data);
+        else
+            _blake3?.Update(data);
     }
 
     public AscfRawHashBytes FinalizeHashes()
@@ -41,10 +51,13 @@ internal sealed class AscfRawContentHasher : IDisposable
             hashes = hashes.WithSha1(sha1);
         }
 
-        if (_blake3 != null)
+        if (_nativeBlake3 is not null || _blake3 is not null)
         {
             Span<byte> blake3 = stackalloc byte[AscfFileFormat.Blake3HashSize];
-            _blake3.Finalize(blake3);
+            if (_nativeBlake3 is { } native)
+                native.Finalize(blake3);
+            else
+                _blake3!.Finalize(blake3);
             hashes = hashes.WithBlake3(blake3);
         }
 
@@ -55,5 +68,8 @@ internal sealed class AscfRawContentHasher : IDisposable
     {
         _sha1?.Dispose();
         _blake3?.Dispose();
+        var native = _nativeBlake3;
+        _nativeBlake3 = null;
+        native?.Dispose();
     }
 }

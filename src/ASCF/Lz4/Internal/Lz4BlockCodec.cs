@@ -5,8 +5,7 @@ namespace ASCF.Lz4;
 
 internal static unsafe class Lz4BlockCodec
 {
-    private static readonly bool _useNative = OperatingSystem.IsWindows()
-        && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    private static readonly bool _useNative = NativeLz4.IsAvailable;
 
     [StructLayout(LayoutKind.Auto)]
     public readonly record struct EncodedBlock(int RawLength, int StoredLength)
@@ -15,7 +14,10 @@ internal static unsafe class Lz4BlockCodec
     }
 
     public static int MaxUsefulCompressedLength(int rawLength)
-        => rawLength <= 13 ? 0 : rawLength - 1;
+        => rawLength < 13 ? 0 : rawLength - 1;
+
+    public static int GetCompressionBufferLength(int rawLength, int destinationLimit)
+        => Math.Min(destinationLimit, LZ4Codec.MaximumOutputSize(rawLength));
 
     public static EncodedBlock Encode(ReadOnlySpan<byte> raw, Span<byte> compressedDestination)
     {

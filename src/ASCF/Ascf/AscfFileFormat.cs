@@ -102,6 +102,9 @@ public static class AscfFileFormat
             : checked((int)((rawSize + rawChunkSize - 1) / rawChunkSize));
     }
 
+    public static long GetEncodedSizeUpperBound(long rawSize, int rawChunkSize)
+        => checked(rawSize + HeaderSize + IndexFooterSize + (long)GetChunkCount(rawSize, rawChunkSize) * (ChunkHeaderSize + IndexEntrySize));
+
     public static int GetDefaultWorkerCount(int maxWorkerCount)
     {
         if (maxWorkerCount <= 0)

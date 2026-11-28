@@ -9,16 +9,16 @@ internal static class AscfChunkCompressor
     public static EncodedChunk Encode(byte[] rawBuffer, int rawLength, int maxUsefulCompressedLength)
     {
         byte[]? rawBufferOwner = rawBuffer;
-        byte[]? compressedBuffer = maxUsefulCompressedLength == 0
-            ? null
-            : ArrayPool<byte>.Shared.Rent(maxUsefulCompressedLength);
+        byte[]? compressedBuffer = null;
         try
         {
-            var raw = rawBufferOwner!.AsSpan(0, rawLength);
+            var raw = rawBuffer.AsSpan(0, rawLength);
             var rawChecksum = AscfChecksum.ComputeXxHash3(raw);
-            if (compressedBuffer != null)
+            var compressionLength = Lz4BlockCodec.GetCompressionBufferLength(rawLength, maxUsefulCompressedLength);
+            if (compressionLength != 0)
             {
-                var encoded = Lz4BlockCodec.EncodeWithFastCheck(raw, compressedBuffer.AsSpan(0, maxUsefulCompressedLength));
+                compressedBuffer = ArrayPool<byte>.Shared.Rent(compressionLength);
+                var encoded = Lz4BlockCodec.EncodeWithFastCheck(raw, compressedBuffer.AsSpan(0, compressionLength));
                 if (!encoded.StoresRaw)
                 {
                     var storedChecksum = AscfChecksum.ComputeXxHash3(compressedBuffer.AsSpan(0, encoded.StoredLength));
