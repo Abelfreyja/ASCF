@@ -13,6 +13,8 @@ public interface IAscfStreamDecodeScheduler
 {
     bool AllowsChunkReadAhead => false;
 
+    ArrayPool<byte> GetScratchPool(int minimumLength) => ArrayPool<byte>.Shared;
+
     ValueTask WaitForBytesAsync(long encodedLength, CancellationToken token);
 
     ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token);
@@ -1401,6 +1403,7 @@ public static partial class AscfFileReader
         long encodedOffset = AscfFileFormat.HeaderSize;
         var entries = new List<AscfChunkIndexEntry>(fileHeader.ChunkCount);
         byte[]? rentedRaw = null;
+        var rawPool = ArrayPool<byte>.Shared;
         byte[]? rentedStored = null;
         try
         {
@@ -1418,19 +1421,22 @@ public static partial class AscfFileReader
                     await WaitForInputAsync(checked(encodedOffset + AscfFileFormat.ChunkHeaderSize + chunk.StoredLength)).ConfigureAwait(false);
                 }
                 IAsyncDisposable? lease = scheduler is null ? null : await scheduler.AcquireAsync(token).ConfigureAwait(false);
+                var storedPool = ArrayPool<byte>.Shared;
                 byte[]? compressed = null;
                 try
                 {
+                    if (scheduler is not null)
+                        storedPool = scheduler.GetScratchPool(chunk.StoredLength);
                     compressed = chunk.StoresRaw && decodedArray is not null
                         ? []
-                        : scheduler is null ? RentStored(chunk.StoredLength) : ArrayPool<byte>.Shared.Rent(chunk.StoredLength);
-                    var raw = chunk.StoresRaw || decodedArray is not null ? [] : rentedRaw ??= ArrayPool<byte>.Shared.Rent(chunk.RawLength);
+                        : scheduler is null ? RentStored(chunk.StoredLength) : storedPool.Rent(chunk.StoredLength);
+                    var raw = chunk.StoresRaw || decodedArray is not null ? [] : rentedRaw ?? RentRaw(chunk.RawLength);
                     Memory<byte>? destination = decodedArray?.AsMemory(checked((int)rawSize), chunk.RawLength);
                     ReadOnlyMemory<byte> decoded = await ReadAndWriteChunkAsync(encodedStream, output, hasher, chunk,
                         chunkHeader, compressed, raw, transform, writeWirePayload, token, destination).ConfigureAwait(false);
                     if (scheduler is not null && consumer is not null && !chunk.StoresRaw)
                     {
-                        ArrayPool<byte>.Shared.Return(compressed);
+                        storedPool.Return(compressed);
                         compressed = null;
                     }
                     if (lease is not null)
@@ -1443,12 +1449,18 @@ public static partial class AscfFileReader
                 }
                 finally
                 {
-                    if (lease is not null)
-                        await lease.DisposeAsync().ConfigureAwait(false);
-                    if (scheduler is not null && consumer is null)
-                        ReturnRaw();
-                    if (scheduler is not null && compressed is { Length: > 0 })
-                        ArrayPool<byte>.Shared.Return(compressed);
+                    try
+                    {
+                        if (lease is not null)
+                            await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (scheduler is not null && consumer is null)
+                            ReturnRaw();
+                        if (scheduler is not null && compressed is { Length: > 0 })
+                            storedPool.Return(compressed);
+                    }
                 }
 
                 entries.Add(ToIndexEntry(chunk, encodedOffset));
@@ -1491,11 +1503,17 @@ public static partial class AscfFileReader
             await available.ConfigureAwait(false);
         }
 
+        byte[] RentRaw(int length)
+        {
+            rawPool = scheduler?.GetScratchPool(length) ?? ArrayPool<byte>.Shared;
+            return rentedRaw = rawPool.Rent(length);
+        }
+
         void ReturnRaw()
         {
             if (rentedRaw is null)
                 return;
-            ArrayPool<byte>.Shared.Return(rentedRaw);
+            rawPool.Return(rentedRaw);
             rentedRaw = null;
         }
     }

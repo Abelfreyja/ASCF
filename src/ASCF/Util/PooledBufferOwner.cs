@@ -4,16 +4,18 @@ namespace ASCF.Util;
 
 internal sealed class PooledBufferOwner : IDisposable
 {
+    private readonly ArrayPool<byte> _pool;
     private readonly int _offset;
     private byte[] _buffer;
 
-    public PooledBufferOwner(byte[] buffer, int length, int offset = 0)
+    public PooledBufferOwner(byte[] buffer, int length, int offset = 0, ArrayPool<byte>? pool = null)
     {
         if (offset < 0 || length < 0 || offset > buffer.Length - length)
         {
             throw new ArgumentOutOfRangeException(nameof(length), length, "Pooled buffer range is invalid.");
         }
 
+        _pool = pool ?? ArrayPool<byte>.Shared;
         _buffer = buffer;
         _offset = offset;
         Length = length;
@@ -29,6 +31,11 @@ internal sealed class PooledBufferOwner : IDisposable
             throw new InvalidOperationException("Cannot take an offset pooled buffer.");
         }
 
+        if (_pool != ArrayPool<byte>.Shared)
+        {
+            throw new InvalidOperationException("Cannot take a buffer owned by a private pool.");
+        }
+
         var ownedBuffer = _buffer;
         _buffer = [];
         return ownedBuffer;
@@ -41,7 +48,7 @@ internal sealed class PooledBufferOwner : IDisposable
             return;
         }
 
-        ArrayPool<byte>.Shared.Return(_buffer);
+        _pool.Return(_buffer);
         _buffer = [];
     }
 }

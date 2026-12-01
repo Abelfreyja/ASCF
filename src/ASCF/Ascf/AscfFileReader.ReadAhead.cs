@@ -82,22 +82,23 @@ public static partial class AscfFileReader
         await WaitForDecodeBytesAsync(scheduler, checked(payloadOffset + chunk.StoredLength), encodedLength, token)
             .ConfigureAwait(false);
 
-        var stored = ArrayPool<byte>.Shared.Rent(chunk.StoredLength);
+        var storedPool = scheduler.GetScratchPool(chunk.StoredLength);
+        var stored = storedPool.Rent(chunk.StoredLength);
         try
         {
             await input.ReadExactlyAsync(stored.AsMemory(0, chunk.StoredLength), token).ConfigureAwait(false);
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(stored);
+            storedPool.Return(stored);
             throw;
         }
 
-        return new ReadAheadChunk(chunk, DecodeReadAheadPayloadAsync(chunk, stored, scheduler, token));
+        return new ReadAheadChunk(chunk, DecodeReadAheadPayloadAsync(chunk, stored, storedPool, scheduler, token));
     }
 
     private static async Task<PooledBufferOwner> DecodeReadAheadPayloadAsync(AscfChunkHeader chunk, byte[] stored,
-        IAscfStreamDecodeScheduler scheduler, CancellationToken token)
+        ArrayPool<byte> storedPool, IAscfStreamDecodeScheduler scheduler, CancellationToken token)
     {
         PooledBufferOwner? decoded = null;
         byte[]? storedToReturn = stored;
@@ -110,13 +111,14 @@ public static partial class AscfFileReader
                 ValidateStoredChecksumAndRawIfStoredRaw(chunk, stored.AsSpan(0, chunk.StoredLength));
                 if (chunk.StoresRaw)
                 {
-                    decoded = new PooledBufferOwner(stored, chunk.StoredLength);
+                    decoded = new PooledBufferOwner(stored, chunk.StoredLength, pool: storedPool);
                     storedToReturn = null;
                 }
                 else
                 {
-                    var buffer = ArrayPool<byte>.Shared.Rent(chunk.RawLength);
-                    decoded = new PooledBufferOwner(buffer, chunk.RawLength);
+                    var rawPool = scheduler.GetScratchPool(chunk.RawLength);
+                    var buffer = rawPool.Rent(chunk.RawLength);
+                    decoded = new PooledBufferOwner(buffer, chunk.RawLength, pool: rawPool);
                     var raw = buffer.AsSpan(0, chunk.RawLength);
                     Lz4BlockCodec.Decode(stored.AsSpan(0, chunk.StoredLength), raw, chunk.RawLength);
                     ValidateRawChecksum(chunk, raw);
@@ -132,7 +134,7 @@ public static partial class AscfFileReader
         finally
         {
             if (storedToReturn is not null)
-                ArrayPool<byte>.Shared.Return(storedToReturn);
+                storedPool.Return(storedToReturn);
         }
     }
 
