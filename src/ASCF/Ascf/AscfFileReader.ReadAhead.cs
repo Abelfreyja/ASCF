@@ -53,7 +53,7 @@ public static partial class AscfFileReader
         }
         catch
         {
-            await stop.CancelAsync().ConfigureAwait(false);
+            await stop.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await DisposeReadAheadPayloadAsync(payload).ConfigureAwait(false);
             if (pending is not null)
             {
