@@ -159,7 +159,7 @@ public static class WrappedLz4FileFormat
         var wrappedHeader = ReadHeader(input.Length, header, options);
 
         using var staged = FileFormatPaths.CreateStagedFile(outputPath);
-        using var hasher = AscfRawContentHasher.Create(algorithms);
+        using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
         if (CanDecodeStreamPayloadDirectly(wrappedHeader, options))
         {
             await ExtractDirectPayloadToStagedFileAsync(input, staged, wrappedHeader, hasher, transform: null, options, token)
@@ -332,7 +332,7 @@ public static class WrappedLz4FileFormat
         }
 
         using var staged = FileFormatPaths.CreateStagedFile(outputPath);
-        using var hasher = AscfRawContentHasher.Create(algorithms);
+        using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
         await ExtractDirectPayloadToStagedFileAsync(wrappedStream, staged, header, hasher, transform, options, token)
             .ConfigureAwait(false);
         staged.Commit();
@@ -348,7 +348,13 @@ public static class WrappedLz4FileFormat
     public static byte[] DecodeToArray(byte[] wrapped, Lz4FormatOptions options)
     {
         options.Validate();
-        var header = ReadHeader(wrapped.LongLength, wrapped, options);
+        return DecodeArrayPayload(wrapped, options);
+    }
+
+    private static byte[] DecodeArrayPayload(byte[] wrapped, Lz4FormatOptions options)
+    {
+        var header = ParseHeader(wrapped.LongLength, wrapped, options)
+            ?? throw new InvalidDataException("Wrapped LZ4 header is invalid.");
         if (header.OutputLength > options.MaxInMemoryDecodeBytes)
         {
             throw new InvalidDataException($"Wrapped LZ4 output length is too large for an in-memory decode ({header.OutputLength} bytes).");
@@ -377,30 +383,11 @@ public static class WrappedLz4FileFormat
     {
         options.Validate();
         AscfRawHashAlgorithmFlags.ValidateSupported(algorithms, nameof(algorithms));
-        var header = ReadHeader(wrapped.LongLength, wrapped, options);
-        if (header.OutputLength > options.MaxInMemoryDecodeBytes)
-        {
-            throw new InvalidDataException($"Wrapped LZ4 output length is too large for an in-memory decode ({header.OutputLength} bytes).");
-        }
-
-        using var hasher = AscfRawContentHasher.Create(algorithms);
-        if (header.OutputLength == 0)
-        {
-            return new DecodedArrayResult([], FinalizeRawHashes(hasher), 0);
-        }
-
-        var payload = wrapped.AsSpan(HeaderSize, header.InputLength);
-        if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
-        {
-            var raw = payload.ToArray();
+        var raw = DecodeArrayPayload(wrapped, options);
+        using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
+        if (raw.Length != 0)
             hasher?.AppendData(raw);
-            return new DecodedArrayResult(raw, FinalizeRawHashes(hasher), header.OutputLength);
-        }
-
-        var decoded = new byte[header.OutputLength];
-        Lz4BlockCodec.Decode(payload, decoded, header.OutputLength);
-        hasher?.AppendData(decoded);
-        return new DecodedArrayResult(decoded, FinalizeRawHashes(hasher), header.OutputLength);
+        return new DecodedArrayResult(raw, FinalizeRawHashes(hasher), raw.LongLength);
     }
 
     public static Header? TryReadHeader(long fileLength, ReadOnlySpan<byte> header)
@@ -409,6 +396,11 @@ public static class WrappedLz4FileFormat
     public static Header? TryReadHeader(long fileLength, ReadOnlySpan<byte> header, Lz4FormatOptions options)
     {
         options.Validate();
+        return ParseHeader(fileLength, header, options);
+    }
+
+    private static Header? ParseHeader(long fileLength, ReadOnlySpan<byte> header, Lz4FormatOptions options)
+    {
         if (header.Length < HeaderSize)
         {
             return null;
@@ -486,11 +478,15 @@ public static class WrappedLz4FileFormat
 
         var input = FileFormatStreams.OpenReadAsync(path, bufferSize);
         await using (input.ConfigureAwait(false))
-        {
-            var header = new byte[HeaderSize];
-            var read = await FileFormatStreamReader.ReadUpToAsync(input, header.AsMemory(0, header.Length), token).ConfigureAwait(false);
-            return read == header.Length ? TryReadHeader(fileLength, header, options) : null;
-        }
+            return await TryReadHeaderAsync(input, fileLength, options, token).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<Header?> TryReadHeaderAsync(Stream input, long fileLength,
+        Lz4FormatOptions options, CancellationToken token)
+    {
+        var header = new byte[HeaderSize];
+        var read = await FileFormatStreamReader.ReadUpToAsync(input, header, token).ConfigureAwait(false);
+        return read == header.Length ? ParseHeader(fileLength, header, options) : null;
     }
 
     public static Header? TryReadHeader(string path, long fileLength, int bufferSize)
@@ -529,6 +525,44 @@ public static class WrappedLz4FileFormat
         return ToSha1HashResult(result);
     }
 
+    /// <summary> Validates the wrapper and hashes the decoded payload from the same open file. </summary>
+    public static async Task<FileFormatRawHashResult> ComputeRawHashesAsync(
+        string wrappedPath,
+        AscfRawHashAlgorithms algorithms,
+        Lz4FormatOptions options,
+        CancellationToken token)
+    {
+        options.Validate();
+        AscfRawHashAlgorithmFlags.ValidateSupported(algorithms, nameof(algorithms));
+
+        var input = FileFormatStreams.OpenReadAsync(wrappedPath, options.BufferSize);
+        await using (input.ConfigureAwait(false))
+            return await HashWrapperAsync(input, input.Length, algorithms, options, token).ConfigureAwait(false);
+    }
+
+    /// <summary> Validates and hashes a wrapped LZ4 payload at the stream's current position. </summary>
+    /// <param name="wrappedStream"> The caller owned stream. It remains open. </param>
+    /// <param name="wrappedLength"> The length of the wrapper, including its header. </param>
+    /// <param name="algorithms"> The raw content digests to compute. </param>
+    /// <param name="options"> The wrapper size limits and hash settings. </param>
+    /// <param name="token"> Cancels the read. </param>
+    public static ValueTask<FileFormatRawHashResult> ComputeRawHashesAsync(
+        Stream wrappedStream, long wrappedLength, AscfRawHashAlgorithms algorithms, Lz4FormatOptions options, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(wrappedStream);
+        options.Validate();
+        AscfRawHashAlgorithmFlags.ValidateSupported(algorithms, nameof(algorithms));
+        return HashWrapperAsync(wrappedStream, wrappedLength, algorithms, options, token);
+    }
+
+    private static async ValueTask<FileFormatRawHashResult> HashWrapperAsync(
+        Stream input, long length, AscfRawHashAlgorithms algorithms, Lz4FormatOptions options, CancellationToken token)
+    {
+        var header = length < HeaderSize ? null : await TryReadHeaderAsync(input, length, options, token).ConfigureAwait(false);
+        return await ComputeRawPayloadHashesAsync(input, header ?? throw new InvalidDataException("Wrapped LZ4 header is invalid."),
+            algorithms, options.CopyBufferSize, options.PreferNativeBlake3, token).ConfigureAwait(false);
+    }
+
     public static async Task<FileFormatRawHashResult> ComputeRawHashesAsync(
         string wrappedPath,
         Header header,
@@ -545,32 +579,42 @@ public static class WrappedLz4FileFormat
         await using (input.ConfigureAwait(false))
         {
             input.Position = HeaderSize;
-            using var hasher = AscfRawContentHasher.Create(algorithms);
-            if (header.OutputLength == 0)
-            {
-                return ToRawHashResult(hasher, 0);
-            }
+            return await ComputeRawPayloadHashesAsync(input, header, algorithms, copyBufferSize, preferNativeBlake3: false, token)
+                .ConfigureAwait(false);
+        }
+    }
 
-            if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
-            {
-                await FileFormatHashing.AppendExactlyAsync(input, hasher, header.InputLength, copyBufferSize, token).ConfigureAwait(false);
-                return ToRawHashResult(hasher, header.OutputLength);
-            }
+    private static async ValueTask<FileFormatRawHashResult> ComputeRawPayloadHashesAsync(Stream input, Header header,
+        AscfRawHashAlgorithms algorithms, int copyBufferSize, bool preferNativeBlake3, CancellationToken token)
+    {
+        using var hasher = AscfRawContentHasher.Create(algorithms, preferNativeBlake3);
+        if (header.OutputLength == 0)
+        {
+            return ToRawHashResult(hasher, 0);
+        }
 
-            var compressed = ArrayPool<byte>.Shared.Rent(header.InputLength);
-            var raw = ArrayPool<byte>.Shared.Rent(header.OutputLength);
-            try
-            {
-                await input.ReadExactlyAsync(compressed.AsMemory(0, header.InputLength), token).ConfigureAwait(false);
-                Lz4BlockCodec.Decode(compressed.AsSpan(0, header.InputLength), raw.AsSpan(0, header.OutputLength), header.OutputLength);
-                hasher?.AppendData(raw.AsSpan(0, header.OutputLength));
-                return ToRawHashResult(hasher, header.OutputLength);
-            }
-            finally
-            {
+        if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
+        {
+            await FileFormatStreamReader.CopyExactlyAsync(input, destination: null, header.InputLength, copyBufferSize,
+                transform: null, hasher, token).ConfigureAwait(false);
+            return ToRawHashResult(hasher, header.OutputLength);
+        }
+
+        var compressed = ArrayPool<byte>.Shared.Rent(header.InputLength);
+        byte[]? raw = null;
+        try
+        {
+            await input.ReadExactlyAsync(compressed.AsMemory(0, header.InputLength), token).ConfigureAwait(false);
+            raw = ArrayPool<byte>.Shared.Rent(header.OutputLength);
+            Lz4BlockCodec.Decode(compressed.AsSpan(0, header.InputLength), raw.AsSpan(0, header.OutputLength), header.OutputLength);
+            hasher?.AppendData(raw.AsSpan(0, header.OutputLength));
+            return ToRawHashResult(hasher, header.OutputLength);
+        }
+        finally
+        {
+            if (raw is not null)
                 ArrayPool<byte>.Shared.Return(raw);
-                ArrayPool<byte>.Shared.Return(compressed);
-            }
+            ArrayPool<byte>.Shared.Return(compressed);
         }
     }
 
@@ -606,7 +650,7 @@ public static class WrappedLz4FileFormat
 
         if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
         {
-            FileFormatHashing.AppendExactly(input, hasher, header.InputLength, copyBufferSize);
+            FileFormatStreamReader.HashExactly(input, hasher, header.InputLength, copyBufferSize);
             return ToRawHashResult(hasher, header.OutputLength);
         }
 
@@ -634,19 +678,16 @@ public static class WrappedLz4FileFormat
         options.Validate();
         AscfRawHashAlgorithmFlags.ValidateSupported(algorithms, nameof(algorithms));
         var header = ReadHeader(wrapped.Length, wrapped, options);
-        if (header.OutputLength == 0)
-        {
-            using var emptyHasher = AscfRawContentHasher.Create(algorithms);
-            return ToRawHashResult(emptyHasher, 0);
-        }
-
         if (header.OutputLength > options.MaxInMemoryDecodeBytes)
         {
             throw new InvalidDataException($"Wrapped LZ4 output length is too large for an in-memory hash ({header.OutputLength} bytes).");
         }
 
+        using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
+        if (header.OutputLength == 0)
+            return ToRawHashResult(hasher, 0);
+
         var payload = wrapped.Slice(HeaderSize, header.InputLength);
-        using var hasher = AscfRawContentHasher.Create(algorithms);
         if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
         {
             hasher?.AppendData(payload[..header.OutputLength]);
@@ -685,7 +726,8 @@ public static class WrappedLz4FileFormat
         var outputStream = output.OpenSequentialWrite(options.BufferSize);
         await using (outputStream.ConfigureAwait(false))
         {
-            await CopyRawPayloadAsync(input, outputStream, inputLength, hasher, transform, options, token).ConfigureAwait(false);
+            await FileFormatStreamReader.CopyExactlyAsync(input, outputStream, inputLength, options.CopyBufferSize,
+                transform, hasher, token).ConfigureAwait(false);
         }
     }
 
@@ -821,8 +863,8 @@ public static class WrappedLz4FileFormat
 
         if (Lz4BlockCodec.IsStoredRaw(header.OutputLength, header.InputLength))
         {
-            await CopyRawPayloadAsync(input, output, header.InputLength, hasher: null, transform, options, token)
-                .ConfigureAwait(false);
+            await FileFormatStreamReader.CopyExactlyAsync(input, output, header.InputLength, options.CopyBufferSize,
+                transform, hasher: null, token).ConfigureAwait(false);
             return;
         }
 
@@ -844,41 +886,6 @@ public static class WrappedLz4FileFormat
         {
             ArrayPool<byte>.Shared.Return(raw);
             ArrayPool<byte>.Shared.Return(compressed);
-        }
-    }
-
-    private static async Task CopyRawPayloadAsync(
-        Stream input,
-        Stream output,
-        long inputLength,
-        AscfRawContentHasher? hasher,
-        AscfBufferTransform? transform,
-        Lz4FormatOptions options,
-        CancellationToken token)
-    {
-        var buffer = ArrayPool<byte>.Shared.Rent(options.CopyBufferSize);
-        try
-        {
-            var remaining = inputLength;
-            while (remaining > 0)
-            {
-                var readLength = checked((int)Math.Min(buffer.Length, remaining));
-                var read = await input.ReadAsync(buffer.AsMemory(0, readLength), token).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    throw new EndOfStreamException();
-                }
-
-                var span = buffer.AsSpan(0, read);
-                transform?.Invoke(span);
-                hasher?.AppendData(span);
-                await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-                remaining -= read;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -912,6 +919,7 @@ public static class WrappedLz4FileFormat
                         wrappedLength - HeaderSize,
                         options.CopyBufferSize,
                         transform,
+                        hasher: null,
                         token)
                     .ConfigureAwait(false);
             }
@@ -942,7 +950,7 @@ public static class WrappedLz4FileFormat
         Lz4FormatOptions options,
         CancellationToken token)
     {
-        using var hasher = AscfRawContentHasher.Create(algorithms);
+        using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
         hasher?.AppendData(raw.Span);
         var maxCompressedLength = Lz4BlockCodec.MaxUsefulCompressedLength(raw.Length);
         var storedBuffer = maxCompressedLength == 0 ? Array.Empty<byte>() : ArrayPool<byte>.Shared.Rent(maxCompressedLength);
@@ -998,7 +1006,7 @@ public static class WrappedLz4FileFormat
         {
             sourceView.SafeMemoryMappedViewHandle.AcquirePointer(ref sourcePointer);
             var sourceData = sourcePointer + sourceView.PointerOffset;
-            using var hasher = AscfRawContentHasher.Create(algorithms);
+            using var hasher = AscfRawContentHasher.Create(algorithms, options.PreferNativeBlake3);
             hasher?.AppendData(new ReadOnlySpan<byte>(sourceData, rawLength));
 
             token.ThrowIfCancellationRequested();

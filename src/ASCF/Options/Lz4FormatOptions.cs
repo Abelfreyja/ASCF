@@ -11,6 +11,9 @@ public sealed record Lz4FormatOptions
     public int MaxInMemoryDecodeBytes { get; init; } = AscfFileFormat.DefaultMaxInMemoryDecodeBytes;
     public int BufferSize { get; init; } = AscfFileFormat.DefaultBufferSize;
     public int CopyBufferSize { get; init; } = AscfFileFormat.DefaultBufferSize;
+
+    public bool PreferNativeBlake3 { get; init; }
+
     public int MemoryMappedCompressionThreshold { get; init; } = 8 * 1024 * 1024;
     public int MemoryMappedDecodeThreshold { get; init; } = 128 * 1024 * 1024;
 

@@ -1,53 +1,22 @@
 using System.Buffers;
-using ASCF;
 
 namespace ASCF.Util;
 
 internal static class FileFormatStreamReader
 {
-    public static async Task<int> ReadUpToAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
-    {
-        var offset = 0;
-        while (offset < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer.Slice(offset), token).ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-
-            offset += read;
-        }
-
-        return offset;
-    }
+    public static ValueTask<int> ReadUpToAsync(Stream stream, Memory<byte> buffer, CancellationToken token)
+        => stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, token);
 
     public static int ReadUpTo(Stream stream, Span<byte> buffer)
-    {
-        var offset = 0;
-        while (offset < buffer.Length)
-        {
-            var read = stream.Read(buffer[offset..]);
-            if (read == 0)
-            {
-                break;
-            }
-
-            offset += read;
-        }
-
-        return offset;
-    }
-
-    public static Task CopyExactlyAsync(Stream source, Stream destination, long bytesToCopy, int bufferSize, CancellationToken token)
-        => CopyExactlyAsync(source, destination, bytesToCopy, bufferSize, transform: null, token);
+        => stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
 
     public static async Task CopyExactlyAsync(
         Stream source,
-        Stream destination,
+        Stream? destination,
         long bytesToCopy,
         int bufferSize,
         AscfBufferTransform? transform,
+        AscfRawContentHasher? hasher,
         CancellationToken token)
     {
         if (bytesToCopy <= 0)
@@ -56,10 +25,10 @@ internal static class FileFormatStreamReader
         }
 
         FileFormatBuffers.ValidateBufferSize(bufferSize, nameof(bufferSize));
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(bufferSize, bytesToCopy));
         try
         {
-            await CopyExactlyAsync(source, destination, bytesToCopy, buffer, transform, token).ConfigureAwait(false);
+            await CopyExactlyAsync(source, destination, bytesToCopy, buffer, transform, hasher, token).ConfigureAwait(false);
         }
         finally
         {
@@ -67,15 +36,13 @@ internal static class FileFormatStreamReader
         }
     }
 
-    public static Task CopyExactlyAsync(Stream source, Stream destination, long bytesToCopy, byte[] buffer, CancellationToken token)
-        => CopyExactlyAsync(source, destination, bytesToCopy, buffer, transform: null, token);
-
-    private static async Task CopyExactlyAsync(
+    public static async Task CopyExactlyAsync(
         Stream source,
-        Stream destination,
+        Stream? destination,
         long bytesToCopy,
-        byte[] buffer,
+        Memory<byte> buffer,
         AscfBufferTransform? transform,
+        AscfRawContentHasher? hasher,
         CancellationToken token)
     {
         if (bytesToCopy <= 0)
@@ -91,15 +58,37 @@ internal static class FileFormatStreamReader
         var remaining = bytesToCopy;
         while (remaining > 0)
         {
-            var read = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), token).ConfigureAwait(false);
+            var read = await source.ReadAsync(buffer[..(int)Math.Min(buffer.Length, remaining)], token).ConfigureAwait(false);
             if (read == 0)
             {
                 throw new EndOfStreamException();
             }
 
-            transform?.Invoke(buffer.AsSpan(0, read));
-            await destination.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+            var data = buffer[..read];
+            transform?.Invoke(data.Span);
+            hasher?.AppendData(data.Span);
+            if (destination is not null)
+                await destination.WriteAsync(data, token).ConfigureAwait(false);
             remaining -= read;
+        }
+    }
+
+    public static void HashExactly(Stream source, AscfRawContentHasher? hasher, int byteCount, int bufferSize)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(bufferSize, byteCount));
+        try
+        {
+            while (byteCount > 0)
+            {
+                var data = buffer.AsSpan(0, Math.Min(byteCount, buffer.Length));
+                source.ReadExactly(data);
+                hasher?.AppendData(data);
+                byteCount -= data.Length;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 }
